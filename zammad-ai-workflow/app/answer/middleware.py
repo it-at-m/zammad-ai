@@ -154,7 +154,11 @@ async def _build_kb_context(runtime: Any, query_model: BaseChatModel, messages: 
 
 
 def build_knowledgebase_middleware(query_model: BaseChatModel):
-    """Create middleware that injects KB context before the model is called."""
+    """Create middleware that injects KB context before the model is called.
+
+    Parameters:
+        query_model (BaseChatModel): Model used to generate the knowledge-base search query.
+    """
 
     @before_agent
     async def knowledgebase_middleware(state: dict[str, Any], runtime: Any) -> dict[str, Any] | None:
@@ -175,7 +179,11 @@ def build_knowledgebase_middleware(query_model: BaseChatModel):
 
 
 def _split_into_exchanges(messages: list[Any]) -> list[list[Any]]:
-    """Group messages into exchanges, keeping tool results attached to their tool calls."""
+    """Group messages into exchanges, keeping tool results attached to their tool calls.
+
+    Parameters:
+        messages (list[Any]): Conversation messages to group into exchanges.
+    """
     exchanges: list[list[Any]] = []
     index = 0
     while index < len(messages):
@@ -217,6 +225,9 @@ def _truncate_kb_context(
     messages that already fit stay unchanged.
 
     Parameters:
+        messages (list[Any]): Conversation messages containing the knowledge-base context message.
+        budget_tokens (int): Maximum number of tokens the messages may occupy.
+        chars_per_token (float): Estimated characters per token for token-count approximation.
         untruncated_content (str | None): Knowledge-base content to size the
             replacement from. Defaults to the current message content; pass
             the pre-truncation text to grow the context back after other
@@ -294,6 +305,13 @@ def _trim_messages_to_budget(
     best effort: when protected messages alone exceed the budget, every
     removable exchange is still dropped.
 
+    Parameters:
+        messages (list[Any]): Conversation messages to trim.
+        budget_tokens (int): Maximum number of tokens the messages may occupy.
+        chars_per_token (float): Estimated characters per token for token-count approximation.
+        keep_latest_tool_exchange (bool): Whether to preserve the latest tool exchange.
+            Defaults to False.
+
     Returns the kept messages together with the exchanges that were removed.
     """
     total = count_tokens_approximately(messages, chars_per_token=chars_per_token)
@@ -351,6 +369,11 @@ def _release_laws_of_removed_exchanges(
 
     Without this, the law tool would answer with a reference to previously
     retrieved documents that are no longer part of the message history.
+
+    Parameters:
+        removed_exchanges (list[list[Any]]): Exchanges that were removed from the conversation.
+        runtime (Any): Agent runtime whose context holds the set of already searched laws.
+        law_ids_by_tool_name (Mapping[str, str] | None): Mapping from law tool names to law ids.
     """
     if not law_ids_by_tool_name:
         return
@@ -448,7 +471,18 @@ async def _format_answer(
     format_langfuse_prompt: Any,
     session_id: str | None = None,
 ) -> AnswerCandidate:
-    """Format the answer of the agent."""
+    """Format the answer of the agent.
+
+    Parameters:
+        chat_model (BaseChatModel): Model that renders the final answer text.
+        structured_response (AnswerCandidate): Draft answer whose response and subject are reformatted.
+        langfuse_client (Any | None): Langfuse client used to build the run config; None to use a
+            default config.
+        format_prompt (str): System prompt text of the formatting chain.
+        format_langfuse_prompt (Any): Langfuse prompt object attached to the prompt template;
+            None to skip.
+        session_id (str | None): Session id propagated to Langfuse. Defaults to None.
+    """
     prompt_template = ChatPromptTemplate(
         messages=[
             ("system", format_prompt),
