@@ -15,32 +15,6 @@ logger = getLogger("zammad-ai.frontend")
 FrontendResult = tuple[str, str, str, str, str, str]
 
 API_BASE_URL = "http://localhost:8080"
-EXAMPLE_PAYLOADS: list[tuple[str, str]] = [
-    (
-        "MA_beantwortet",
-        "Guten Tag, unter folgendem Link finden Sie alle Informationen rund um den internationalen Führerschein: Dort können Sie auch direkt online einen Antrag stellen. Alternativ können Sie einen Termin vereinbaren und sich den internationalen Führerschein Vorort ausstellen lassen: Mit freundlichen Grüßen",
-    ),
-    (
-        "Fragen",
-        "Sehr geehrte Damen und Herren, wie im Anhang zu sehen ist habe ich eine Bestätigung der bestandenen Praxisprüfung erhalten, mit der ich aber anscheinend noch nicht fahren darf. Muss ich für die Prüfungsbescheinigung für begleitetes Fahren ein Termin ausmachen, weil alle anderen haben diese Bescheinigung eigentlich am Tag ihrer Prüfung direkt erhalten. Mit freundlichen Grüssen Straße",
-    ),
-    (
-        "Terminanfrage",
-        "Sehr geehrten Damen und Herren ich möchte gerne einen Termin für den umtausch meiner Führerschein. Mit freundichen Grüßen",
-    ),
-    (
-        "Anfrage_Bearbeitungsstand",
-        "Sehr geehrte Damen und Herren, bis wann ist denn mit der Bearbeitung des Umtausches zu rechnen? Ich würde gern im kommenden Urlaub einen gültigen Führerschein bei mir haben. Danke und freundliche Grüße",
-    ),
-    (
-        "Zuordnung nicht möglich",
-        'Hallo, Ihre EMail mit dem Betreff "Führerschein" konnte leider nicht an einen oder mehrere Empfänger zugestellt werden. Die Nachricht hatte eine Größe von 14.99 MB, wir akzeptieren jedoch nur EMails mit einer Größe von bis zu 10 MB. Bitte reduzieren Sie die Größe Ihrer Nachricht und versuchen Sie es erneut. Vielen Dank für Ihr Verständnis. Mit freundlichen Grüßen Postmaster von dbszammad.muenchen.de',
-    ),
-    (
-        "Nachreichung",
-        "Hallo wie telefonisch vereinbart sende ich Ihnen die Bestätigung des Zertifikates zu. Zu dem wollte ich mich nochmals entschuldigen mich so spät gemeldet zu haben da meine aktuelle Lebenssituation nicht auf dem graden weg ist. Aktuell wohne ich nichtmehr bei meinen eltern sondern übernachte bei meiner Freundin. Ich hoffe das ich mein Zertifikat schnellst möglich bekomme und ihnen das direkt zu senden kann. Denn der Führerschein ist lebensnotwendig für mich. Mit freundlichen Grüßen",
-    ),
-]
 
 
 def _empty_result(message: str = "") -> FrontendResult:
@@ -460,17 +434,6 @@ def build_frontend(
                 )
                 input_text = gr.Textbox(label="Ticket-Text", placeholder="Geben Sie hier Ihre Anfrage ein...", lines=10)
                 submit_btn = gr.Button("Absenden", variant="primary")
-
-                gr.Markdown("### Beispiele")
-                with gr.Row():
-                    for label, payload in EXAMPLE_PAYLOADS[:2]:
-                        gr.Button(label, size="sm").click(lambda text=payload: text, outputs=input_text)
-                with gr.Row():
-                    for label, payload in EXAMPLE_PAYLOADS[2:4]:
-                        gr.Button(label, size="sm").click(lambda text=payload: text, outputs=input_text)
-                with gr.Row():
-                    for label, payload in EXAMPLE_PAYLOADS[4:6]:
-                        gr.Button(label, size="sm").click(lambda text=payload: text, outputs=input_text)
 
                 # System / configuration info (collapsible, interactive)
                 gr.Markdown("### System Info")
