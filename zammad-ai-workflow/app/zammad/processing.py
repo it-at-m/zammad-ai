@@ -124,7 +124,7 @@ def build_ticket_processing_state(
         )
         for article in articles
     )
-    has_shared_draft = any("shared draft" in _article_text(article) for article in articles)
+    has_shared_draft = any(article.internal and "shared draft" in _article_text(article) for article in articles)
     has_no_answer_internal_note = any(_is_no_answer_internal_note(article) for article in articles)
     has_ai_internal_note = any(
         article.internal

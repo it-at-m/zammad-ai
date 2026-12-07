@@ -392,6 +392,35 @@ def test_build_ticket_processing_state_uses_shared_draft_article_marker() -> Non
     assert state.already_processed is True
 
 
+def test_build_ticket_processing_state_ignores_public_shared_draft_mention() -> None:
+    """A public published answer mentioning a shared draft must not count as a draft marker."""
+    ticket = ZammadTicket(
+        id=19,
+        group_id=31,
+        articles=[
+            ZammadArticle(id=1, ticket_id=19, text="Inhalt des Anliegens", internal=False, author="Customer"),
+            ZammadArticle(id=2, ticket_id=19, text="Eingang Ihres Anliegens", internal=False, author="System"),
+            ZammadArticle(
+                id=3,
+                ticket_id=19,
+                text="Please review the shared draft.",
+                internal=False,
+                author="AI-Author",
+            ),
+        ],
+    )
+
+    state = build_ticket_processing_state(
+        ticket,
+        ai_group_id=99,
+        ai_group_name="AI-Group",
+        ai_ticket_author="AI-Author",
+    )
+
+    assert state.has_shared_draft is False
+    assert state.has_ai_public_note is True
+
+
 def test_ensure_ticket_not_already_processed_allows_only_no_answer_note() -> None:
     """The feedback path may proceed when the only marker is a just-posted no-answer note."""
     ticket = ZammadTicket(
@@ -460,6 +489,36 @@ def test_ensure_ticket_not_already_processed_allows_only_ai_public_note() -> Non
             ai_group_name="AI-Group",
             ai_ticket_author="AI-Author",
         )
+
+
+def test_ensure_ticket_not_already_processed_allows_published_answer_mentioning_shared_draft() -> None:
+    """A published answer whose body mentions a shared draft must not block the feedback recheck."""
+    ticket = ZammadTicket(
+        id=20,
+        group_id=31,
+        articles=[
+            ZammadArticle(id=1, ticket_id=20, text="Inhalt des Anliegens", internal=False, author="Customer"),
+            ZammadArticle(id=2, ticket_id=20, text="Eingang Ihres Anliegens", internal=False, author="System"),
+            ZammadArticle(
+                id=3,
+                ticket_id=20,
+                text="Please review the shared draft.",
+                internal=False,
+                author="AI-Author",
+            ),
+        ],
+    )
+
+    state = ensure_ticket_not_already_processed(
+        ticket,
+        ai_group_id=99,
+        ai_group_name="AI-Group",
+        ai_ticket_author="AI-Author",
+        allow_ai_public_note=True,
+    )
+
+    assert state.has_ai_public_note is True
+    assert state.has_shared_draft is False
 
 
 def test_ensure_ticket_not_already_processed_allows_no_answer_note_and_ai_group_together() -> None:
