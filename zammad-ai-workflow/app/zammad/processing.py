@@ -118,6 +118,7 @@ def build_ticket_processing_state(
         and (
             "feedback zu shared draft" in _article_text(article)
             or "feedback zum ki-antwortvorschlag" in _article_text(article)
+            or "feedback zur ki-antwort" in _article_text(article)
             or "feedback zur statischen antwort" in _article_text(article)
             or "feedback zur no-answer" in _article_text(article)
         )
@@ -161,6 +162,7 @@ def ensure_ticket_not_already_processed(
     duplicate_detection_enabled: bool = True,
     allow_no_answer_internal_note: bool = False,
     allow_in_ai_group: bool = False,
+    allow_ai_public_note: bool = False,
 ) -> TicketProcessingState:
     """Raise when a ticket already contains AI or human processing markers."""
     state = build_ticket_processing_state(
@@ -176,6 +178,8 @@ def ensure_ticket_not_already_processed(
         allowed_reasons.add("already_in_ai_group")
     if allow_no_answer_internal_note:
         allowed_reasons.add("no_answer_internal_note_present")
+    if allow_ai_public_note:
+        allowed_reasons.add("ai_public_note_present")
     if allowed_reasons and set(state.reasons).issubset(allowed_reasons):
         return state
     if state.already_processed:

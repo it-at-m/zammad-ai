@@ -190,6 +190,36 @@ def test_build_ticket_processing_state_detects_configured_ai_public_note() -> No
     assert "ai_public_note_present" in state.reasons
 
 
+def test_build_ticket_processing_state_detects_published_answer_feedback_note() -> None:
+    """The feedback note for auto-published answers should count as a feedback marker."""
+    ticket = ZammadTicket(
+        id=17,
+        group_id=31,
+        articles=[
+            ZammadArticle(id=1, ticket_id=17, text="Inhalt des Anliegens", internal=False, author="Customer"),
+            ZammadArticle(id=2, ticket_id=17, text="Eingang Ihres Anliegens", internal=False, author="System"),
+            ZammadArticle(
+                id=3,
+                ticket_id=17,
+                text="Feedback zur KI-Antwort geben (öffnet ein neues Fenster)",
+                internal=True,
+                author="AI-Author",
+                subject="Feedback zur KI-Antwort",
+            ),
+        ],
+    )
+
+    state = build_ticket_processing_state(
+        ticket,
+        ai_group_id=99,
+        ai_group_name="AI-Group",
+        ai_ticket_author="AI-Author",
+    )
+
+    assert state.has_feedback_note is True
+    assert state.already_processed is True
+
+
 def test_build_ticket_processing_state_ignores_plain_ai_group_mentions_in_internal_notes() -> None:
     """Only the documented move-note format should trigger the move-note guard."""
     ticket = ZammadTicket(
@@ -393,6 +423,43 @@ def test_ensure_ticket_not_already_processed_allows_only_no_answer_note() -> Non
     )
 
     assert state.has_no_answer_internal_note is True
+
+
+def test_ensure_ticket_not_already_processed_allows_only_ai_public_note() -> None:
+    """The feedback path may proceed when the only marker is the just-posted public answer."""
+    ticket = ZammadTicket(
+        id=18,
+        group_id=31,
+        articles=[
+            ZammadArticle(id=1, ticket_id=18, text="Inhalt des Anliegens", internal=False, author="Customer"),
+            ZammadArticle(id=2, ticket_id=18, text="Eingang Ihres Anliegens", internal=False, author="System"),
+            ZammadArticle(
+                id=3,
+                ticket_id=18,
+                text="Das ist die veröffentlichte Antwort",
+                internal=False,
+                author="AI-Author",
+            ),
+        ],
+    )
+
+    state = ensure_ticket_not_already_processed(
+        ticket,
+        ai_group_id=99,
+        ai_group_name="AI-Group",
+        ai_ticket_author="AI-Author",
+        allow_ai_public_note=True,
+    )
+
+    assert state.has_ai_public_note is True
+
+    with pytest.raises(TicketAlreadyProcessedError):
+        ensure_ticket_not_already_processed(
+            ticket,
+            ai_group_id=99,
+            ai_group_name="AI-Group",
+            ai_ticket_author="AI-Author",
+        )
 
 
 def test_ensure_ticket_not_already_processed_allows_no_answer_note_and_ai_group_together() -> None:

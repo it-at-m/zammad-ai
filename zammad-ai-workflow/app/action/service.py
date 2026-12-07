@@ -181,6 +181,41 @@ class ActionService:
                 except Exception:
                     # Don't fail the action execution if scheduling fails — just log
                     self.logger.error("Failed to schedule pending-close update for ticket.", exc_info=True)
+                if self.settings.frontend.feedback.post_internal_note:
+                    if isinstance(response, StaticAnswer):
+                        feedback_trace_id = self._create_feedback_trace(
+                            user_text=triage.user_text[: self.max_user_text_length],
+                            response=response,
+                            session_id=effective_session_id,
+                        )
+                    try:
+                        if original_group_id is None:
+                            await self._post_feedback_internal_note(
+                                ticket_id=ticket_id,
+                                user_text=triage.user_text[: self.max_user_text_length],
+                                response=response,
+                                trace_id=feedback_trace_id,
+                                allow_in_ai_group=allow_in_ai_group,
+                                allow_no_answer_internal_note=allow_no_answer_internal_note,
+                                allow_ai_public_note=True,
+                                published=True,
+                            )
+                        else:
+                            await self._post_feedback_internal_note(
+                                ticket_id=ticket_id,
+                                user_text=triage.user_text[: self.max_user_text_length],
+                                response=response,
+                                trace_id=feedback_trace_id,
+                                original_group_id=original_group_id,
+                                original_group_name=original_group_name,
+                                allow_in_ai_group=allow_in_ai_group,
+                                allow_no_answer_internal_note=allow_no_answer_internal_note,
+                                allow_ai_public_note=True,
+                                published=True,
+                            )
+                    except Exception:
+                        # Don't fail the action execution if the feedback note fails — just log
+                        self.logger.error("Failed to post feedback note for published answer.", exc_info=True)
             else:
                 if original_group_id is None:
                     await self._ensure_ticket_not_already_processed(
@@ -373,6 +408,8 @@ class ActionService:
         original_group_name: str | None = None,
         allow_in_ai_group: bool = False,
         allow_no_answer_internal_note: bool = False,
+        allow_ai_public_note: bool = False,
+        published: bool = False,
     ) -> None:
         await self._ensure_ticket_not_already_processed(
             ticket_id,
@@ -380,6 +417,7 @@ class ActionService:
             original_group_id=original_group_id,
             original_group_name=original_group_name,
             allow_in_ai_group=allow_in_ai_group,
+            allow_ai_public_note=allow_ai_public_note,
         )
         if trace_id and self.settings.frontend.base_url:
             # Generate a per-link token using the trace IO and the configured salt
@@ -390,8 +428,12 @@ class ActionService:
             if isinstance(response, AnswerCandidate):
                 subject: str = response.subject if response.subject else ""
                 output = subject + "\n\n" + response.response
-                note_title = "Feedback zum KI-Antwortvorschlag"
-                link_text = "Feedback zu Shared Draft geben"
+                if published:
+                    note_title = "Feedback zur KI-Antwort"
+                    link_text = "Feedback zur KI-Antwort geben"
+                else:
+                    note_title = "Feedback zum KI-Antwortvorschlag"
+                    link_text = "Feedback zu Shared Draft geben"
             elif isinstance(response, StaticAnswer):
                 output = response.response
                 note_title = "Feedback zur statischen Antwort"
@@ -432,6 +474,7 @@ class ActionService:
         original_group_id: int | None = None,
         original_group_name: str | None = None,
         allow_in_ai_group: bool = False,
+        allow_ai_public_note: bool = False,
     ) -> TicketProcessingState | None:
         if not self.settings.zammad.duplicate_detection_enabled:
             return None
@@ -453,6 +496,7 @@ class ActionService:
             duplicate_detection_enabled=self.settings.zammad.duplicate_detection_enabled,
             allow_no_answer_internal_note=allow_no_answer_internal_note,
             allow_in_ai_group=allow_in_ai_group,
+            allow_ai_public_note=allow_ai_public_note,
         )
 
     async def get_answer(
