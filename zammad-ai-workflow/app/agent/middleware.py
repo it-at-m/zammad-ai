@@ -5,17 +5,23 @@ Two middlewares wrap the loop around the model-decided core:
 - The submit gate (`build_submit_gate_middleware`) intercepts `submit_*` tool calls
   and rejects them with an instructive `ToolMessage` until `route_request` has
   resolved a category and action in the `AgentContext`, and again once a result
-  was submitted. The model sees the rejection and can self-correct.
-- The loop exit (`build_loop_exit_middleware`) ends the run deterministically —
-  independent of model behavior — when the resolved action type is not `AIAnswer`
-  (`NoAction` / `StaticAnswer`), or right after a submit tool stored its payload.
+  was submitted. The model sees the rejection and can self-correct. Each run's
+  submit check and tool execution are serialized with the run's `_submit_lock`,
+  because the tool node executes concurrent tool calls of one model message via
+  `asyncio.gather`; the lock is released on validation failure so a corrected
+  submission can proceed.
+- The loop exit (`build_loop_exit_middleware`) runs before every model call and
+  ends the run deterministically, independent of model behavior, when the
+  resolved action type is not `AIAnswer` (`NoAction` / `StaticAnswer`), or when a
+  submit tool has stored its payload. Checking before the model call means a
+  submitted run exits without another model call.
 """
 
 from collections.abc import Awaitable, Callable
 from logging import Logger
 from typing import Any
 
-from langchain.agents.middleware import AgentState, after_model, wrap_tool_call
+from langchain.agents.middleware import AgentState, before_model, wrap_tool_call
 from langchain.messages import ToolMessage
 from langchain.tools.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
@@ -38,6 +44,12 @@ def build_submit_gate_middleware():
     exist in the agent context yet, or when a result was already submitted. The
     returned instructive `ToolMessage` lets the model self-correct. All other
     tool calls pass through untouched.
+
+    The check and the awaited tool execution of every submit call run while
+    holding the run's `_submit_lock`, so concurrent submit calls of one model
+    message cannot both pass before a terminal result is stored. The lock is
+    released when the handler returns an error result (e.g. schema validation
+    failure) or raises, so a corrected submission can proceed.
 
     Returns:
         AgentMiddleware: Middleware wrapping every tool call of the loop.
@@ -62,36 +74,61 @@ def build_submit_gate_middleware():
             return await handler(request)
 
         context = getattr(request.runtime, "context", None)
-        if getattr(context, "submitted_answer", None) is not None or getattr(context, "submitted_triage", False):
-            logger.warning("Duplicate submit attempt blocked by the submit gate.")
-            return ToolMessage(content=SUBMIT_GATE_DUPLICATE, tool_call_id=request.tool_call["id"])
-
-        if getattr(context, "category", None) is None or getattr(context, "action", None) is None:
-            logger.warning("Submit attempt before routing blocked by the submit gate.")
-            return ToolMessage(content=SUBMIT_GATE_REJECTION, tool_call_id=request.tool_call["id"])
-
-        return await handler(request)
+        lock = getattr(context, "_submit_lock", None)
+        if lock is not None:
+            async with lock:
+                return await _guarded_submit(request, handler, context)
+        return await _guarded_submit(request, handler, context)
 
     return submit_gate_middleware
+
+
+async def _guarded_submit(
+    request: ToolCallRequest,
+    handler: Callable[[ToolCallRequest], Awaitable[ToolMessage]],
+    context: Any,
+) -> ToolMessage:
+    """Run the gate checks for one submit call and execute the tool when allowed.
+
+    Parameters:
+        request (ToolCallRequest): The pending submit tool call.
+        handler (Callable[[ToolCallRequest], Awaitable[ToolMessage]]): The wrapped tool execution.
+        context (Any): The run's agent context holding the routing and submit state.
+
+    Returns:
+        ToolMessage: The tool result, or an instructive rejection message.
+    """
+    if getattr(context, "submitted_answer", None) is not None or getattr(context, "submitted_triage", False):
+        logger.warning("Duplicate submit attempt blocked by the submit gate.")
+        return ToolMessage(content=SUBMIT_GATE_DUPLICATE, tool_call_id=request.tool_call["id"])
+
+    if getattr(context, "category", None) is None or getattr(context, "action", None) is None:
+        logger.warning("Submit attempt before routing blocked by the submit gate.")
+        return ToolMessage(content=SUBMIT_GATE_REJECTION, tool_call_id=request.tool_call["id"])
+
+    return await handler(request)
 
 
 def build_loop_exit_middleware():
     """Create middleware that ends the loop deterministically.
 
-    The exit runs after every model call and jumps to the end of the agent graph
-    when the run is finished without further model involvement:
+    The exit runs before every model call and jumps to the end of the agent
+    graph when the run is finished without further model involvement:
 
     - a submit tool stored its payload (`submitted_answer` or `submitted_triage`),
-      so the run is complete;
+      so the run is complete and exits before another model call;
     - `route_request` resolved an action whose type is not `AIAnswer`
       (`NoAction` / `StaticAnswer`), which the downstream nodes handle
       deterministically without a submit call.
 
+    Runs with an unsubmitted `AIAnswer` action stay active: the check returns
+    None and the model call proceeds.
+
     Returns:
-        AgentMiddleware: Middleware observing every model response of the loop.
+        AgentMiddleware: Middleware observing the loop before every model call.
     """
 
-    @after_model(can_jump_to=["end"])
+    @before_model(can_jump_to=["end"])
     async def loop_exit_middleware(state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
         """Jump to the end when the run is deterministically finished.
 

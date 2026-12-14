@@ -14,13 +14,19 @@ Contract:
   the finished payload out of the loop.
 - Deterministic loop exit reads: `action` — when the resolved action type is not
   `AIAnswer` (`NoAction` / `StaticAnswer`) the loop ends without a submit call — and
-  the submitted payload fields, which end the loop right after a submit.
+  the submitted payload fields, which end the loop before the next model call.
+- The private `_submit_lock` serializes each submit call's gate check and tool
+  execution per run, because the tool node executes concurrent tool calls of one
+  model message via `asyncio.gather`; it is released on validation failure so a
+  corrected submission can proceed.
 - `knowledgebase_context` (inherited) is seeded once at graph entry by the
   `_build_kb_context` helper exported from `app.answer.middleware`; the existing
   knowledge-base middleware then skips its own query generation.
 """
 
-from pydantic import Field
+from asyncio import Lock
+
+from pydantic import Field, PrivateAttr
 
 from app.answer.agent import AgentContext as AnswerAgentContext
 from app.models.answer import AnswerCandidate, NoAnswerPossible
@@ -35,6 +41,8 @@ class AgentContext(AnswerAgentContext):
     `searched_laws` from `app.answer.agent.AgentContext`, so the existing
     knowledge-base and context-trimming middleware keep working unchanged.
     """
+
+    _submit_lock: Lock = PrivateAttr(default_factory=Lock)
 
     category: Category | None = Field(
         default=None,

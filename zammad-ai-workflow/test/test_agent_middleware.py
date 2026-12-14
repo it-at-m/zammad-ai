@@ -10,6 +10,7 @@ from langchain.messages import AIMessage, HumanMessage, ToolMessage
 from langchain.tools import ToolRuntime, tool
 from langchain.tools.tool_node import ToolCallRequest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from pydantic import Field
 
 from app.agent.context import AgentContext
 from app.agent.middleware import (
@@ -173,7 +174,7 @@ async def test_exit_jumps_after_answer_submit() -> None:
     context = routed_context()
     context.submitted_answer = AnswerCandidate(response=VALID_RESPONSE, documents=[])
 
-    result = await exit_middleware.aafter_model({}, SimpleNamespace(context=context))
+    result = await exit_middleware.abefore_model({}, SimpleNamespace(context=context))
 
     assert result == {"jump_to": "end"}
 
@@ -185,7 +186,7 @@ async def test_exit_jumps_after_triage_submit() -> None:
     context = routed_context()
     context.submitted_triage = True
 
-    result = await exit_middleware.aafter_model({}, SimpleNamespace(context=context))
+    result = await exit_middleware.abefore_model({}, SimpleNamespace(context=context))
 
     assert result == {"jump_to": "end"}
 
@@ -195,7 +196,7 @@ async def test_exit_jumps_for_noaction() -> None:
     """A resolved NoAction action ends the loop without a submit call."""
     exit_middleware = build_loop_exit_middleware()
 
-    result = await exit_middleware.aafter_model(
+    result = await exit_middleware.abefore_model(
         {},
         SimpleNamespace(context=routed_context(action_type=ActionTypes.NoAction)),
     )
@@ -208,7 +209,7 @@ async def test_exit_jumps_for_static_answer() -> None:
     """A resolved StaticAnswer action ends the loop without a submit call."""
     exit_middleware = build_loop_exit_middleware()
 
-    result = await exit_middleware.aafter_model(
+    result = await exit_middleware.abefore_model(
         {},
         SimpleNamespace(context=routed_context(action_type=ActionTypes.StaticAnswer)),
     )
@@ -221,7 +222,7 @@ async def test_exit_continues_for_aianswer() -> None:
     """A resolved AIAnswer action keeps the loop running until a submit."""
     exit_middleware = build_loop_exit_middleware()
 
-    result = await exit_middleware.aafter_model({}, SimpleNamespace(context=routed_context()))
+    result = await exit_middleware.abefore_model({}, SimpleNamespace(context=routed_context()))
 
     assert result is None
 
@@ -231,7 +232,7 @@ async def test_exit_continues_before_routing() -> None:
     """Without routing the loop keeps running."""
     exit_middleware = build_loop_exit_middleware()
 
-    result = await exit_middleware.aafter_model({}, SimpleNamespace(context=make_context()))
+    result = await exit_middleware.abefore_model({}, SimpleNamespace(context=make_context()))
 
     assert result is None
 
@@ -241,7 +242,7 @@ async def test_exit_continues_without_context() -> None:
     """A missing runtime context keeps the loop running."""
     exit_middleware = build_loop_exit_middleware()
 
-    result = await exit_middleware.aafter_model({}, SimpleNamespace())
+    result = await exit_middleware.abefore_model({}, SimpleNamespace())
 
     assert result is None
 
@@ -250,12 +251,19 @@ async def test_exit_continues_without_context() -> None:
 
 
 class ScriptedChatModel(GenericFakeChatModel):
-    """Fake chat model that ignores tool binding and replays scripted messages."""
+    """Fake chat model that ignores tool binding, replays scripted messages, and counts model calls."""
+
+    calls: list[int] = Field(default_factory=list)
 
     def bind_tools(self, tools: Any, **kwargs: Any) -> "ScriptedChatModel":
         """Return the model itself so the scripted messages stay in control."""
         del tools, kwargs
         return self
+
+    def _generate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> Any:
+        """Record one model call and return the next scripted message."""
+        self.calls.append(len(self.calls) + 1)
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
 
 @tool("fake_route", description="Route stand-in for route_request.", parse_docstring=False, response_format="content")
@@ -273,7 +281,7 @@ def tool_call(name: str, call_id: str, **args: Any) -> dict[str, Any]:
 
 @pytest.mark.asyncio
 async def test_loop_gates_then_submits_then_exits() -> None:
-    """A scripted run: early submit is rejected, routing unlocks it, submit ends the loop."""
+    """A scripted run: early submit is rejected, the active run searches, submit ends it without another model call."""
     route_calls: list[str] = []
     search_calls: list[str] = []
 
@@ -298,27 +306,33 @@ async def test_loop_gates_then_submits_then_exits() -> None:
     script = [
         AIMessage(content="", tool_calls=[tool_call("submit_answer", "c1", response="too early", documents=[])]),
         AIMessage(content="", tool_calls=[tool_call("fake_route_counted", "c2", action_type="AIAnswer")]),
+        AIMessage(content="", tool_calls=[tool_call("fake_search_counted", "c3", query="still active")]),
         AIMessage(
             content="",
             tool_calls=[
                 tool_call(
                     "submit_answer",
-                    "c3",
+                    "c4",
                     response=VALID_RESPONSE,
                     documents=[],
                     subject=VALID_SUBJECT,
                 )
             ],
         ),
-        AIMessage(content="", tool_calls=[tool_call("fake_search_counted", "c4", query="should not run")]),
+        AIMessage(content="", tool_calls=[tool_call("fake_search_counted", "c5", query="should not run")]),
     ]
     context = make_context()
-    agent = _build_test_agent(script, tools=[fake_route_counted, fake_search_counted])
+    model = ScriptedChatModel(messages=iter(script))
+    agent = _build_test_agent(model, tools=[fake_route_counted, fake_search_counted])
 
     result = await agent.ainvoke({"messages": [HumanMessage(content="Bitte helfen")]}, context=context)
 
+    # Completed run: exactly four model calls (rejected submit, route, active
+    # search, submit); the exit prevents the fifth model call entirely.
+    assert len(model.calls) == 4
     assert route_calls == ["AIAnswer"]
-    assert search_calls == []
+    # Still-active phase: the search between routing and submit executed.
+    assert search_calls == ["still active"]
     stored = context.submitted_answer
     assert isinstance(stored, AnswerCandidate)
     assert stored.response == VALID_RESPONSE
@@ -331,8 +345,62 @@ async def test_loop_gates_then_submits_then_exits() -> None:
 
 
 @pytest.mark.asyncio
+async def test_loop_serializes_concurrent_submits_of_one_message() -> None:
+    """Two submit calls in one model message: the second is rejected as a duplicate."""
+    route_calls: list[str] = []
+
+    @tool(
+        "fake_route_counted",
+        description="Route stand-in for route_request.",
+        parse_docstring=False,
+        response_format="content",
+    )
+    async def fake_route_counted(runtime: ToolRuntime[AgentContext], action_type: str = "AIAnswer") -> str:
+        runtime.context.category = Category(name="Ausweis")
+        runtime.context.action = Action(name="AI Answer", description="d", type=ActionTypes(action_type))
+        route_calls.append(action_type)
+        return "Routed."
+
+    script = [
+        AIMessage(content="", tool_calls=[tool_call("fake_route_counted", "c1", action_type="AIAnswer")]),
+        AIMessage(
+            content="",
+            tool_calls=[
+                tool_call("submit_answer", "c2", response=VALID_RESPONSE, documents=[], subject=VALID_SUBJECT),
+                tool_call(
+                    "submit_answer",
+                    "c3",
+                    response=VALID_RESPONSE,
+                    documents=[],
+                    subject="y" * 50,
+                ),
+            ],
+        ),
+        AIMessage(content="", tool_calls=[tool_call("fake_route_counted", "c4", action_type="AIAnswer")]),
+    ]
+    context = make_context()
+    model = ScriptedChatModel(messages=iter(script))
+    agent = _build_test_agent(model, tools=[fake_route_counted])
+
+    result = await agent.ainvoke({"messages": [HumanMessage(content="Bitte helfen")]}, context=context)
+
+    # Completed run: the exit prevents the third model call.
+    assert len(model.calls) == 2
+    assert route_calls == ["AIAnswer"]
+    # Exactly one submit stored a terminal result, the concurrent twin was rejected.
+    duplicates = [
+        message
+        for message in result["messages"]
+        if isinstance(message, ToolMessage) and message.content == SUBMIT_GATE_DUPLICATE
+    ]
+    assert len(duplicates) == 1
+    stored = context.submitted_answer
+    assert isinstance(stored, AnswerCandidate)
+
+
+@pytest.mark.asyncio
 async def test_loop_exits_on_non_aianswer_action() -> None:
-    """After routing to NoAction the loop ends before further tools can run."""
+    """After routing to NoAction the loop ends before the next model call or tool can run."""
     search_calls: list[str] = []
 
     @tool("fake_search_counted", description="Search stand-in.", parse_docstring=False, response_format="content")
@@ -346,19 +414,23 @@ async def test_loop_exits_on_non_aianswer_action() -> None:
         AIMessage(content="", tool_calls=[tool_call("fake_search_counted", "c2", query="should not run")]),
     ]
     context = make_context()
-    agent = _build_test_agent(script, tools=[fake_route, fake_search_counted])
+    model = ScriptedChatModel(messages=iter(script))
+    agent = _build_test_agent(model, tools=[fake_route, fake_search_counted])
 
     await agent.ainvoke({"messages": [HumanMessage(content="Bitte helfen")]}, context=context)
 
+    # Completed run: exactly one model call; the non-AIAnswer exit prevents the
+    # second model call, so the scripted search tool call never executes.
+    assert len(model.calls) == 1
     assert search_calls == []
     assert context.action is not None
     assert context.action.type == ActionTypes.NoAction
 
 
-def _build_test_agent(script: list[AIMessage], tools: list) -> Any:
+def _build_test_agent(model: ScriptedChatModel, tools: list) -> Any:
     """Build the loop agent with scripted model, submit tools, and loop middleware."""
     return create_agent(
-        model=ScriptedChatModel(messages=iter(script)),
+        model=model,
         system_prompt="test loop",
         tools=[*tools, *build_submit_tools()],
         context_schema=AgentContext,
