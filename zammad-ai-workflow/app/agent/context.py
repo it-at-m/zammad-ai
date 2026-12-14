@@ -8,9 +8,13 @@ Contract:
 - `route_request` writes: `category`, `action`, `categorization`, `categorize_attempts`.
 - Submit gate (middleware) reads: `category` and `action` — `submit_answer` /
   `submit_no_answer` / `submit_triage` tool calls are rejected until a successful
-  `route_request` call has set both.
+  `route_request` call has set both, and rejected again once a result was submitted.
+- Submit tools write: `submitted_answer` (`submit_answer` / `submit_no_answer`) and
+  `submitted_triage` / `submitted_triage_note` (`submit_triage`) — the transport for
+  the finished payload out of the loop.
 - Deterministic loop exit reads: `action` — when the resolved action type is not
-  `AIAnswer` (`NoAction` / `StaticAnswer`) the loop ends without a submit call.
+  `AIAnswer` (`NoAction` / `StaticAnswer`) the loop ends without a submit call — and
+  the submitted payload fields, which end the loop right after a submit.
 - `knowledgebase_context` (inherited) is seeded once at graph entry by the
   `_build_kb_context` helper exported from `app.answer.middleware`; the existing
   knowledge-base middleware then skips its own query generation.
@@ -19,6 +23,7 @@ Contract:
 from pydantic import Field
 
 from app.answer.agent import AgentContext as AnswerAgentContext
+from app.models.answer import AnswerCandidate, NoAnswerPossible
 from app.models.triage import CategorizationResult
 from app.settings.triage import Action, Category
 
@@ -59,4 +64,22 @@ class AgentContext(AnswerAgentContext):
             "the `pipeline.max_categorize_attempts` setting before `TriageCategoryWrongError` "
             "is raised with the last confidence."
         ),
+    )
+    submitted_answer: AnswerCandidate | NoAnswerPossible | None = Field(
+        default=None,
+        description=(
+            "Validated payload written by `submit_answer` or `submit_no_answer`; None until a "
+            "submit tool ran. Read by the deterministic loop exit and consumed by the facade."
+        ),
+    )
+    submitted_triage: bool = Field(
+        default=False,
+        description=(
+            "Set by `submit_triage` to signal that the routing decision is final. Read by the "
+            "deterministic loop exit and consumed by the facade."
+        ),
+    )
+    submitted_triage_note: str | None = Field(
+        default=None,
+        description="Optional note carried by `submit_triage` alongside the routing decision.",
     )
