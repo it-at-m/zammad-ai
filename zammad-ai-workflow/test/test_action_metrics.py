@@ -102,6 +102,8 @@ async def test_execute_action_counts_posted_answer_metric(settings_factory: Call
     await service.execute_action(ticket_id=1, triage=triage)
 
     post_answer_mock.assert_awaited_once()
+    feedback_note_mock = cast(AsyncMock, service._post_feedback_internal_note)
+    feedback_note_mock.assert_not_awaited()
     assert _get_outcome_counter_value(category="General", action_type="static_answer", outcome="answer") == baseline + 1
 
 
@@ -269,6 +271,126 @@ async def test_execute_action_posts_feedback_note_for_ai_shared_draft_with_captu
         allow_in_ai_group=False,
         allow_no_answer_internal_note=False,
     )
+
+
+@pytest.mark.asyncio
+async def test_execute_action_posts_feedback_note_for_auto_published_answer(
+    settings_factory: Callable[..., ZammadAISettings],
+) -> None:
+    """Auto-published AI answers should still receive a feedback note when enabled."""
+    settings = settings_factory()
+    settings.frontend.feedback.post_internal_note = True
+    service, post_answer_mock, _ = _build_action_service(settings)
+    feedback_note_mock = cast(AsyncMock, service._post_feedback_internal_note)
+    response = AnswerCandidate(
+        subject="S" * 50,
+        response="A" * 200,
+        documents=[],
+        auto_publish=True,
+    )
+    setattr(
+        service,
+        "get_answer",
+        AsyncMock(return_value=_answer_result(response, trace_id="fresh-trace-id")),
+    )
+    triage = TriageResult(
+        user_text="Frage",
+        category=Category(name="General", auto_publish=True),
+        action=Action(name="AI", description="AI", type=ActionTypes.AIAnswer),
+        reasoning="reason",
+        confidence=1.0,
+    )
+
+    await service.execute_action(ticket_id=1, triage=triage)
+
+    post_answer_mock.assert_awaited_once()
+    assert cast(Any, post_answer_mock).await_args.kwargs["internal"] is False
+    feedback_note_mock.assert_awaited_once_with(
+        ticket_id=1,
+        user_text="Frage",
+        response=response,
+        trace_id="fresh-trace-id",
+        allow_in_ai_group=False,
+        allow_no_answer_internal_note=False,
+        allow_ai_public_note=True,
+        published=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_execute_action_posts_feedback_note_for_auto_published_static_answer_with_fresh_trace(
+    settings_factory: Callable[..., ZammadAISettings],
+) -> None:
+    """Auto-published static answers should create a fresh trace for the feedback note."""
+    settings = settings_factory()
+    settings.frontend.feedback.post_internal_note = True
+    service, post_answer_mock, _ = _build_action_service(settings)
+    feedback_note_mock = cast(AsyncMock, service._post_feedback_internal_note)
+    cast(Any, service.answer_service).langfuse_client = _FakeLangfuseClient("stale-trace-id")
+    response = StaticAnswer(response="Antwort")
+    setattr(service, "get_answer", AsyncMock(return_value=_answer_result(response)))
+    triage = TriageResult(
+        user_text="Frage",
+        session_id="categorization-session",
+        category=Category(name="General", auto_publish=True),
+        action=Action(name="Static", description="Static", type=ActionTypes.StaticAnswer, answer="Antwort"),
+        reasoning="reason",
+        confidence=1.0,
+    )
+
+    await service.execute_action(ticket_id=1, triage=triage)
+
+    post_answer_mock.assert_awaited_once()
+    feedback_note_mock.assert_awaited_once_with(
+        ticket_id=1,
+        user_text="Frage",
+        response=response,
+        trace_id="fresh-trace-id",
+        allow_in_ai_group=False,
+        allow_no_answer_internal_note=False,
+        allow_ai_public_note=True,
+        published=True,
+    )
+    assert cast(Any, service.answer_service).langfuse_client.langfuse_handler.last_trace_id == "fresh-trace-id"
+
+
+@pytest.mark.asyncio
+async def test_execute_action_swallows_feedback_note_failure_for_published_answer(
+    settings_factory: Callable[..., ZammadAISettings],
+) -> None:
+    """A failed feedback note must not fail the action after the answer was published."""
+    settings = settings_factory()
+    settings.frontend.feedback.post_internal_note = True
+    service, post_answer_mock, _ = _build_action_service(settings)
+    feedback_note_mock = cast(AsyncMock, service._post_feedback_internal_note)
+    feedback_note_mock.side_effect = RuntimeError("note failed")
+    setattr(
+        service,
+        "get_answer",
+        AsyncMock(
+            return_value=_answer_result(
+                AnswerCandidate(
+                    subject="S" * 50,
+                    response="A" * 200,
+                    documents=[],
+                    auto_publish=True,
+                ),
+                trace_id="fresh-trace-id",
+            )
+        ),
+    )
+    triage = TriageResult(
+        user_text="Frage",
+        category=Category(name="General", auto_publish=True),
+        action=Action(name="AI", description="AI", type=ActionTypes.AIAnswer),
+        reasoning="reason",
+        confidence=1.0,
+    )
+
+    await service.execute_action(ticket_id=1, triage=triage)
+
+    post_answer_mock.assert_awaited_once()
+    feedback_note_mock.assert_awaited_once()
 
 
 @pytest.mark.asyncio
