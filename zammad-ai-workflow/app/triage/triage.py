@@ -1,6 +1,5 @@
 """Core triage service for ticket categorization and action selection."""
 
-from datetime import datetime
 from time import perf_counter
 
 from dotenv import load_dotenv
@@ -20,19 +19,17 @@ from app.errors import (
 from app.guardrails import GuardrailService, get_guardrail_service, reset_guardrail_service
 from app.models.triage import (
     CategorizationResult,
-    DaysSinceRequestResponse,
-    ProcessingIdResponse,
     TriageResult,
 )
 from app.models.zammad import ArticleAttachment, ZammadTicket
-from app.observe.langfuse import generate_session_id
+from app.observe.langfuse import LangfuseError, generate_session_id
 from app.preparser.service import PreparserService, get_preparser_service
 from app.settings import ZammadAISettings
+from app.settings.langfuse import LangfusePrompt
 from app.settings.triage import (
     Action,
     ActionRule,
     Category,
-    Condition,
     FileTriagePrompts,
     LangfuseTriagePrompts,
     StringTriagePrompts,
@@ -41,11 +38,11 @@ from app.settings.triage import (
 from app.settings.zammad import ZammadAPISettings, ZammadEAISettings
 from app.utils.logging import getLogger
 from app.utils.paths import get_prompts_dir
-from app.utils.prompts import load_prompt
+from app.utils.prompts import ResolvedPrompt, load_prompt, resolve_prompt_source
 from app.zammad import BaseZammadClient, ZammadAPIClient, ZammadConnectionError, ZammadEAIClient
 
 from .genai_handler import GenAIHandler
-from .helper import get_operator_function
+from .rules import resolve_action_name
 
 load_dotenv()
 inject_into_ssl()
@@ -114,42 +111,27 @@ class TriageService:
         # Prompt setup based on the type of prompts provided in settings
         self.prompts: dict[TriagePrompt, tuple[str, int | None]]
         categories_langfuse_prompt: PromptClient | None = None
+        langfuse_client: LangfuseClient | None = None
         if isinstance(settings.triage.prompts, LangfuseTriagePrompts):
-            from app.observe import LangfuseClient, LangfuseError
+            from app.observe import LangfuseClient
 
             langfuse_client = LangfuseClient()
-            self.prompts = {}
-            for name, prompt in settings.triage.prompts.prompt_map.items():
-                try:
-                    if name == "categories":
-                        categories_prompt, version, categories_langfuse_prompt = (
-                            langfuse_client.get_prompt_with_reference(
-                                prompt_name=prompt.name,
-                                prompt_label=prompt.label,
-                                prompt_version=prompt.version,
-                            )
-                        )
-                        self.prompts[name] = (categories_prompt, version)
-                    else:
-                        self.prompts[name] = langfuse_client.get_prompt(
-                            prompt_name=prompt.name,
-                            prompt_label=prompt.label,
-                            prompt_version=prompt.version,
-                        )
-                except LangfuseError as e:
-                    logger.error(
-                        f"Failed to initialize triage prompts from Langfuse for '{prompt.name}'.",
-                        exc_info=True,
-                    )
-                    raise TriageError("Triage initialization failed due to Langfuse prompt retrieval error.") from e
-        elif isinstance(settings.triage.prompts, FileTriagePrompts):
-            self.prompts = {
-                name: (load_prompt(path), None) for name, path in settings.triage.prompts.prompt_map.items()
-            }
-        elif isinstance(settings.triage.prompts, StringTriagePrompts):
-            self.prompts = {name: (prompt, None) for name, prompt in settings.triage.prompts.prompt_map.items()}
-        else:
+        elif not isinstance(settings.triage.prompts, FileTriagePrompts | StringTriagePrompts):
             raise ValueError("Invalid type for triage prompts in configuration")
+
+        resolved_prompts: dict[TriagePrompt, ResolvedPrompt] = {}
+        for name, source in settings.triage.prompts.prompt_map.items():
+            try:
+                resolved_prompts[name] = resolve_prompt_source(source, langfuse_client=langfuse_client)
+            except LangfuseError as e:
+                prompt_name = source.name if isinstance(source, LangfusePrompt) else str(source)
+                logger.error(
+                    f"Failed to initialize triage prompts from Langfuse for '{prompt_name}'.",
+                    exc_info=True,
+                )
+                raise TriageError("Triage initialization failed due to Langfuse prompt retrieval error.") from e
+        self.prompts = {name: (resolved.content, resolved.version) for name, resolved in resolved_prompts.items()}
+        categories_langfuse_prompt = resolved_prompts["categories"].langfuse_prompt
 
         # Prepare prompts for GenAI handler with system prompts
         genai_prompts: dict[str, str] = self.prompts.copy()  # type: ignore
@@ -424,7 +406,8 @@ class TriageService:
     ) -> str:
         """Selects the appropriate action name for a categorization using configured action rules and optional message-derived conditions.
 
-        Evaluates action rules associated with the categorization's category. If a rule defines ordered conditions, each condition is evaluated (possibly extracting values from the provided message via the GenAI handler) and its action_name is returned when the condition matches. If a rule matches but none of its conditions match, the rule's default action_name is returned. If the categorization has no category or no rule matches, the configured fallback action name is returned.
+        Delegates the rule evaluation to `app.triage.rules.resolve_action_name`, which is
+        shared with the agentic route tool, and wraps failures into `TriageError`.
 
         Parameters:
             categorization_result (CategorizationResult): The categorization outcome whose category guides rule selection.
@@ -435,54 +418,15 @@ class TriageService:
             str: The chosen action name, or the fallback action name when no rule or matching condition is found.
         """
         try:
-            days_since_request = None
-            days_since_request_extracted = False
-            processing_id = None
-
-            # If no category or it's the no_category, always return no_action
-            if not categorization_result.category or categorization_result.category.name == self.no_category.name:
-                return self.no_action.name
-
-            # Find matching action rule
-            for rule in self.action_rules:
-                if rule.category_name == categorization_result.category.name:
-                    # If there are conditions, evaluate them
-                    if rule.conditions:
-                        conditions: list[Condition] = sorted(rule.conditions, key=lambda c: c.priority)
-                        for condition in conditions:
-                            if condition.field == "days_since_request":
-                                if not days_since_request_extracted:
-                                    days_result: DaysSinceRequestResponse = (
-                                        await self.genai_handler.extract_days_since_request(
-                                            message=message,
-                                            today=datetime.now().date().isoformat(),
-                                            session_id=session_id,
-                                        )
-                                    )
-                                    days_since_request = days_result.days_since_request
-                                    days_since_request_extracted = True
-                                if days_since_request is None:
-                                    continue
-                                if (get_operator_function(operator=condition.operator))(
-                                    days_since_request, condition.value
-                                ):
-                                    return condition.action_name
-
-                            if condition.field == "processing_id":
-                                if processing_id is None:
-                                    processing_result: ProcessingIdResponse = (
-                                        await self.genai_handler.extract_processing_id(
-                                            message=message,
-                                            session_id=session_id,
-                                        )
-                                    )
-                                    processing_id = processing_result.processing_id
-                                if get_operator_function(operator=condition.operator)(processing_id, condition.value):
-                                    return condition.action_name
-                    return rule.action_name
-
-            # Default action if no rules matched
-            return self.no_action.name
+            return await resolve_action_name(
+                handler=self.genai_handler,
+                categorization_result=categorization_result,
+                message=message,
+                action_rules=self.action_rules,
+                no_category_name=self.no_category.name,
+                no_action_name=self.no_action.name,
+                session_id=session_id,
+            )
         except GenAIError as e:
             logger.error("GenAI extraction error during action determination", exc_info=True)
             raise TriageError("Action determination failed due to GenAI error", retryable=e.retryable) from e

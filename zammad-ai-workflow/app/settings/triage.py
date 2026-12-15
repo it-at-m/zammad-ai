@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import warnings
 from enum import Enum
 from string import Formatter
-from typing import ClassVar, Literal
+from typing import Annotated, ClassVar, Literal
 
 from pydantic import BaseModel, Field, FilePath, model_validator
 
+from .answer import FilePromptConfig, LangfusePromptConfig, StringPromptConfig
 from .langfuse import LangfusePrompt
 
 
@@ -26,6 +28,16 @@ class TriageSettings(BaseModel):
     prompts: StringTriagePrompts | FileTriagePrompts | LangfuseTriagePrompts = Field(
         description="Prompts for the triage process. Can be provided as raw strings, file paths, or Langfuse prompt references. All prompts support Jinja2 templating automatically.",
         discriminator="type",
+    )
+    prompt_blocks: "TriagePromptBlocks | None" = Field(
+        default=None,
+        description=(
+            "Block-based prompt structure (routing policy, per-category knowledge, examples) for the "
+            "agent-loop classification prompt. Optional during the migration: the legacy triage chain "
+            "keeps using `prompts`, while the agent prompt assembler prefers `prompt_blocks` when "
+            "configured. When set, every configured category must have a matching category block; "
+            "blocks without a matching category are ignored with a warning."
+        ),
     )
     category_wrong_retry_confidence_threshold: float = Field(
         default=0.5,
@@ -130,6 +142,22 @@ class TriageSettings(BaseModel):
 
         # Validate that prompts are properly configured based on their type
         errors.extend(self._validate_prompt_keys(self.prompts))
+
+        # Validate that the block-based prompt structure covers every configured category
+        if self.prompt_blocks is not None:
+            missing_category_blocks = sorted(category_names - set(self.prompt_blocks.category_blocks))
+            if missing_category_blocks:
+                errors.append(
+                    f"prompt_blocks.category_blocks is missing blocks for categories: {missing_category_blocks}"
+                )
+            orphan_category_blocks = sorted(set(self.prompt_blocks.category_blocks) - category_names)
+            if orphan_category_blocks:
+                warnings.warn(
+                    f"prompt_blocks.category_blocks contains blocks without matching categories "
+                    f"(orphans are ignored): {orphan_category_blocks}",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
         if errors:
             raise ValueError("Invalid triage configuration:\n- " + "\n- ".join(errors))
@@ -245,6 +273,38 @@ class LangfuseTriagePrompts(BaseModel):
     type: Literal["langfuse"] = "langfuse"
     prompt_map: dict[TriagePrompt, "LangfusePrompt"] = Field(
         description="Prompts for the triage process as LangfusePrompt objects. The keys should be 'categories', 'examples', and 'role'.",
+    )
+
+
+TriagePromptBlockSource = Annotated[
+    StringPromptConfig | FilePromptConfig | LangfusePromptConfig,
+    Field(discriminator="type"),
+]
+
+
+class TriagePromptBlocks(BaseModel):
+    """Block-based triage prompt structure for the agent-loop classification prompt.
+
+    Replaces the legacy three-key prompt map with blocks split by concern: a shared
+    routing policy, one knowledge block per category, and the few-shot examples.
+    Each block independently supports the `string`, `file`, and `langfuse` sources.
+    """
+
+    policy: TriagePromptBlockSource = Field(
+        description=(
+            "Routing policy block: sender identification, intent-over-keywords rule, main-concern "
+            "and specificity rules, confidence calibration, and the priority checklist."
+        ),
+    )
+    examples: TriagePromptBlockSource = Field(
+        description="Few-shot examples block with the curated example tickets.",
+    )
+    category_blocks: dict[str, TriagePromptBlockSource] = Field(
+        description=(
+            "Per-category knowledge blocks keyed by the exact category name from `triage.categories`. "
+            "Every configured category requires a matching block; blocks without a matching category "
+            "are ignored with a warning."
+        ),
     )
 
 

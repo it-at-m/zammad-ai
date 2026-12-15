@@ -31,7 +31,7 @@ from app.utils.jinja2 import PromptTemplateRenderer, get_template_renderer
 from app.utils.langchain import extract_structured_response, with_recursion_limit
 from app.utils.logging import getLogger
 from app.utils.paths import get_prompts_dir
-from app.utils.prompts import load_prompt
+from app.utils.prompts import ResolvedPrompt, load_prompt, resolve_prompt_source
 
 from .agent import AgentContext, build_agent
 from .dlf import DLFClient
@@ -398,34 +398,29 @@ class AnswerService:
         prompt_source_name: str,
     ) -> tuple[str, int | None, PromptClient | None]:
         """Resolve a prompt from settings, a file, or Langfuse."""
-        version: int | None = None
-        langfuse_prompt: PromptClient | None = None
         match prompt_config:
             case LangfusePromptConfig():
                 if self.langfuse_client is None:
                     raise ValueError(
                         f"Langfuse must be enabled in settings to use it as a {prompt_source_name} source."
                     )
-                try:
-                    langfuse_prompt_info = prompt_config.prompt
-                    template_content, version, langfuse_prompt_ref = self.langfuse_client.get_prompt_with_reference(
-                        prompt_name=langfuse_prompt_info.name,
-                        prompt_label=langfuse_prompt_info.label,
-                        prompt_version=langfuse_prompt_info.version,
-                    )
-                    return template_content, version, langfuse_prompt_ref
-                except LangfuseError as e:
-                    logger.error(f"Failed to fetch {prompt_source_name} from Langfuse.", exc_info=True)
-                    raise AnswerServiceError(
-                        f"Failed to fetch {prompt_source_name} from Langfuse",
-                        retryable=True,
-                    ) from e
-            case FilePromptConfig():
-                template_content: str = load_prompt(file_path=prompt_config.prompt)
-            case StringPromptConfig():
-                template_content: str = prompt_config.prompt
+            case FilePromptConfig() | StringPromptConfig():
+                pass
             case _:
                 raise ValueError(f"Invalid type for {prompt_source_name} in settings.")
+
+        try:
+            resolved: ResolvedPrompt = resolve_prompt_source(prompt_config.prompt, langfuse_client=self.langfuse_client)
+        except LangfuseError as e:
+            logger.error(f"Failed to fetch {prompt_source_name} from Langfuse.", exc_info=True)
+            raise AnswerServiceError(
+                f"Failed to fetch {prompt_source_name} from Langfuse",
+                retryable=True,
+            ) from e
+
+        template_content: str = resolved.content
+        version: int | None = resolved.version
+        langfuse_prompt: PromptClient | None = resolved.langfuse_prompt
 
         renderer: PromptTemplateRenderer = get_template_renderer()
         if renderer._has_jinja2_syntax(template_content):
