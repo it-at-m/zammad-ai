@@ -27,15 +27,24 @@ Guardrails, preparser, attachment resolution, and length truncation stay outside
 the tool: the facade prepares `AgentContext.user_text` before the loop starts,
 and guardrails move to a dedicated graph entry node.
 
+Concurrency: the tool node executes concurrent tool calls of one model message
+via `asyncio.gather`, so the routing body holds the run's `_submit_lock` — the
+same lock the submit gate holds for its checks — and skips storing when a
+terminal submission already exists. Concurrent `route_request` calls are
+serialized, keeping the categorize budget check and provider attempt atomic per
+context, and routing cannot change after a terminal submission was accepted.
+
 The two seams are the frozen coupling points from the migration plan: Dev B
 swaps the assembler implementation to the block-based prompts and provides the
 extracted action-rule evaluator, without this tool changing.
 """
 
+from contextlib import nullcontext
 from logging import Logger
 from typing import Any, Protocol
 
 from langchain.tools import BaseTool, ToolRuntime, tool
+from langfuse.model import PromptClient
 
 from app.agent.context import AgentContext
 from app.agent.prompts import RoutingPromptAssembler, RoutingPrompts
@@ -47,6 +56,8 @@ from app.utils.logging import getLogger
 logger: Logger = getLogger("zammad-ai.agent.routing")
 
 ROUTE_TOOL_NAME: str = "route_request"
+
+ROUTING_SKIPPED_AFTER_SUBMIT: str = "Routing skipped: a result has already been submitted for this run."
 
 
 class TicketCategorizer(Protocol):
@@ -66,6 +77,8 @@ class TicketCategorizer(Protocol):
         categories_prompt: str,
         examples: str,
         session_id: str | None = None,
+        system_prompt: str | None = None,
+        langfuse_prompt: PromptClient | None = None,
     ) -> CategorizationResult:
         """Categorize a ticket message into one of the configured categories.
 
@@ -76,6 +89,10 @@ class TicketCategorizer(Protocol):
             categories_prompt (str): Additional category-specific prompt fragment.
             examples (str): In-context examples for the categorization prompt.
             session_id (str | None): Optional trace session id.
+            system_prompt (str | None): Assembled classification system prompt overriding the
+                handler's configured template; None keeps the configured template.
+            langfuse_prompt (PromptClient | None): Langfuse prompt reference linked to the
+                categorization trace; used only together with `system_prompt`.
 
         Returns:
             CategorizationResult: Structured categorization result from the model.
@@ -135,7 +152,10 @@ def build_route_tool(
     resolves the action through the rule resolver, and writes the outcome into
     the run's `AgentContext` (`category`, `action`, `categorization`,
     `categorize_attempts`). The categorize budget is shared across all
-    `route_request` calls of a run via `categorize_attempts`.
+    `route_request` calls of a run via `categorize_attempts`. The routing body
+    holds the run's `_submit_lock` — the same lock the submit gate middleware
+    holds for its checks — and skips storing when a terminal submission already
+    exists, so routing cannot change after a terminal submission was accepted.
 
     Parameters:
         genai_handler (TicketCategorizer): Categorize sub-call, in production the `GenAIHandler`.
@@ -167,71 +187,86 @@ def build_route_tool(
     async def route_request(runtime: ToolRuntime[AgentContext]) -> str:
         """Classify the prepared message and write category and action into the context.
 
+        The routing body runs while holding the run's `_submit_lock`, the same lock
+        the submit gate holds for its checks, and returns early when a terminal
+        submission already exists: concurrent route calls are serialized so the
+        categorize budget check and provider attempt stay atomic per context, and
+        routing cannot change after a terminal submission was accepted.
+
         Parameters:
             runtime (ToolRuntime[AgentContext]): Tool runtime whose context receives the routing outcome.
 
         Returns:
-            str: Summary of the resolved category, action, confidence, and reasoning for the agent.
+            str: Summary of the resolved category, action, confidence, and reasoning for the agent,
+                or the skip note when a result was already submitted.
 
         Raises:
             TriageCategoryWrongError: If the categorize budget is exhausted without a valid category.
             TriageError: If the categorize or action-resolution sub-calls fail.
         """
         context = runtime.context
-        message: str = context.user_text or ""
-        session_id: str | None = context.session_id
+        submit_lock = getattr(context, "_submit_lock", None)
+        async with submit_lock if submit_lock is not None else nullcontext():
+            if context.submitted_answer is not None or context.submitted_triage:
+                logger.debug("Routing skipped because a result was already submitted.")
+                return ROUTING_SKIPPED_AFTER_SUBMIT
 
-        if not message.strip():
-            logger.debug("Empty message provided for routing; resolving no-category fallback.")
-            fallback = CategorizationResult(
-                category=no_category,
-                reasoning="Empty message cannot be categorized",
-                confidence=1.0,
-                extracted_values=None,
-            )
-            return _store_routing_result(context, fallback, no_category, no_action)
+            message: str = context.user_text or ""
+            session_id: str | None = context.session_id
 
-        categorization: CategorizationResult | None = None
-        resolved_category: Category | None = None
-        last_confidence: float = context.categorization.confidence if context.categorization else 0.0
-
-        while context.categorize_attempts < max_categorize_attempts and categorization is None:
-            prompts: RoutingPrompts = assembler.assemble()
-            try:
-                result: CategorizationResult = await genai_handler.categorize_ticket(
-                    message=message,
-                    role_description=prompts.role_description,
-                    categories=categories,
-                    categories_prompt=prompts.categories_prompt,
-                    examples=prompts.examples,
-                    session_id=session_id,
+            if not message.strip():
+                logger.debug("Empty message provided for routing; resolving no-category fallback.")
+                fallback = CategorizationResult(
+                    category=no_category,
+                    reasoning="Empty message cannot be categorized",
+                    confidence=1.0,
+                    extracted_values=None,
                 )
-            except GenAIError as e:
-                logger.error("GenAI categorization error during routing.", exc_info=True)
-                raise TriageError("Categorization failed due to GenAI error", retryable=e.retryable) from e
-            context.categorize_attempts += 1
-            last_confidence = result.confidence
-            if result.category is not None and result.category.name in category_names:
-                resolved_category = categories_by_name[result.category.name]
-                categorization = result.model_copy(update={"category": resolved_category})
+                return _store_routing_result(context, fallback, no_category, no_action)
+
+            categorization: CategorizationResult | None = None
+            resolved_category: Category | None = None
+            last_confidence: float = context.categorization.confidence if context.categorization else 0.0
+
+            while context.categorize_attempts < max_categorize_attempts and categorization is None:
+                prompts: RoutingPrompts = assembler.assemble()
+                try:
+                    result: CategorizationResult = await genai_handler.categorize_ticket(
+                        message=message,
+                        role_description=prompts.role_description,
+                        categories=categories,
+                        categories_prompt=prompts.categories_prompt,
+                        examples=prompts.examples,
+                        session_id=session_id,
+                        system_prompt=prompts.system_prompt,
+                        langfuse_prompt=prompts.langfuse_prompt,
+                    )
+                except GenAIError as e:
+                    logger.error("GenAI categorization error during routing.", exc_info=True)
+                    raise TriageError("Categorization failed due to GenAI error", retryable=e.retryable) from e
+                context.categorize_attempts += 1
+                last_confidence = result.confidence
+                if result.category is not None and result.category.name in category_names:
+                    resolved_category = categories_by_name[result.category.name]
+                    categorization = result.model_copy(update={"category": resolved_category})
+                else:
+                    logger.warning(
+                        f"Predicted category is invalid or unknown (categorize attempt {context.categorize_attempts})."
+                    )
+
+            if categorization is None or resolved_category is None:
+                raise TriageCategoryWrongError(
+                    "Predicted category is invalid or unknown",
+                    confidence=last_confidence,
+                )
+
+            if resolved_category.name == no_category.name:
+                action: Action = no_action
             else:
-                logger.warning(
-                    f"Predicted category is invalid or unknown (categorize attempt {context.categorize_attempts})."
-                )
+                action_name = await _resolve_action(action_resolver, categorization, message, session_id)
+                action = actions_by_name.get(action_name, no_action)
 
-        if categorization is None or resolved_category is None:
-            raise TriageCategoryWrongError(
-                "Predicted category is invalid or unknown",
-                confidence=last_confidence,
-            )
-
-        if resolved_category.name == no_category.name:
-            action: Action = no_action
-        else:
-            action_name = await _resolve_action(action_resolver, categorization, message, session_id)
-            action = actions_by_name.get(action_name, no_action)
-
-        return _store_routing_result(context, categorization, resolved_category, action)
+            return _store_routing_result(context, categorization, resolved_category, action)
 
     return route_request
 
@@ -274,6 +309,9 @@ def _store_routing_result(
 ) -> str:
     """Write the routing outcome into the context and return the agent-facing summary.
 
+    Must be called while holding the run's `_submit_lock`, so the write cannot
+    interleave with a submit gate check or land after a terminal submission.
+
     Parameters:
         context (AgentContext): The run's agent context receiving the routing outcome.
         categorization (CategorizationResult): The validated categorization outcome.
@@ -296,6 +334,7 @@ def _store_routing_result(
 
 __all__: list[str] = [
     "ROUTE_TOOL_NAME",
+    "ROUTING_SKIPPED_AFTER_SUBMIT",
     "ActionRuleResolver",
     "TicketCategorizer",
     "build_route_tool",

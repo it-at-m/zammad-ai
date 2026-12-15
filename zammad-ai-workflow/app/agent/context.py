@@ -21,7 +21,9 @@ Contract:
 - The private `_submit_lock` serializes each submit call's gate check and tool
   execution per run, because the tool node executes concurrent tool calls of one
   model message via `asyncio.gather`; it is released on validation failure so a
-  corrected submission can proceed.
+  corrected submission can proceed. `route_request` holds the same lock for its
+  whole routing body and skips storing when a terminal submission already
+  exists, so routing cannot change after a terminal submission was accepted.
 - `knowledgebase_context` (inherited) is seeded once at graph entry by the
   `_build_kb_context` helper exported from `app.answer.middleware`; the existing
   knowledge-base middleware then skips its own query generation.
