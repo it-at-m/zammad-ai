@@ -14,7 +14,10 @@ Contract:
   `route_request` call has set both, and rejected again once a result was submitted.
 - Submit tools write: `submitted_answer` (`submit_answer` / `submit_no_answer`) and
   `submitted_triage` / `submitted_triage_note` (`submit_triage`) — the transport for
-  the finished payload out of the loop.
+  the finished payload out of the loop. The judge node may overwrite
+  `submitted_answer` deterministically (the configured `StaticAnswer` text, or a
+  `NoAnswerPossible` for `NoAction` runs and exhausted turn budgets) and clears it
+  before a repair re-entry so the submit gate accepts a corrected submission.
 - Deterministic loop exit reads: `action` — when the resolved action type is not
   `AIAnswer` (`NoAction` / `StaticAnswer`) the loop ends without a submit call — and
   the submitted payload fields, which end the loop before the next model call.
@@ -24,6 +27,11 @@ Contract:
   corrected submission can proceed. `route_request` holds the same lock for its
   whole routing body and skips storing when a terminal submission already
   exists, so routing cannot change after a terminal submission was accepted.
+- The turn budget middleware increments `agent_turns` before every model call and
+  ends the loop deterministically once `pipeline.max_agent_turns` model calls were
+  made; the counter lives in the context, so the budget spans repair re-entries
+  into the loop subgraph. The judge node maps an unsubmitted exhausted run to the
+  `NoAnswerPossible` path.
 - `knowledgebase_context` (inherited) is seeded once at graph entry by the
   `_build_kb_context` helper exported from `app.answer.middleware`; the existing
   knowledge-base middleware then skips its own query generation.
@@ -34,7 +42,7 @@ from asyncio import Lock
 from pydantic import Field, PrivateAttr
 
 from app.answer.agent import AgentContext as AnswerAgentContext
-from app.models.answer import AnswerCandidate, NoAnswerPossible
+from app.models.answer import AnswerCandidate, NoAnswerPossible, StaticAnswer
 from app.models.triage import CategorizationResult
 from app.settings.triage import Action, Category
 
@@ -92,11 +100,21 @@ class AgentContext(AnswerAgentContext):
             "is raised with the last confidence."
         ),
     )
-    submitted_answer: AnswerCandidate | NoAnswerPossible | None = Field(
+    agent_turns: int = Field(
+        default=0,
+        description=(
+            "Number of model calls the loop has made in this run; incremented by the turn "
+            "budget middleware before each model call and bounded by `pipeline.max_agent_turns`. "
+            "Lives in the context so the budget spans repair re-entries into the loop subgraph."
+        ),
+    )
+    submitted_answer: AnswerCandidate | StaticAnswer | NoAnswerPossible | None = Field(
         default=None,
         description=(
-            "Validated payload written by `submit_answer` or `submit_no_answer`; None until a "
-            "submit tool ran. Read by the deterministic loop exit and consumed by the facade."
+            "Validated payload written by `submit_answer` or `submit_no_answer`, or synthesized "
+            "deterministically by the judge node for `StaticAnswer` actions and exhausted turn "
+            "budgets. None until the run finished. Read by the deterministic loop exit and "
+            "consumed by the facade."
         ),
     )
     submitted_triage: bool = Field(

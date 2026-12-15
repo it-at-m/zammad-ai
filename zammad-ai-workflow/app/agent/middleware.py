@@ -1,6 +1,6 @@
-"""Middleware for the agentic loop: submit gating and deterministic loop exit.
+"""Middleware for the agentic loop: submit gating, loop exit, and turn budget.
 
-Two middlewares wrap the loop around the model-decided core:
+Three middlewares wrap the loop around the model-decided core:
 
 - The submit gate (`build_submit_gate_middleware`) intercepts `submit_*` tool calls
   and rejects them with an instructive `ToolMessage` until `route_request` has
@@ -15,6 +15,10 @@ Two middlewares wrap the loop around the model-decided core:
   resolved action type is not `AIAnswer` (`NoAction` / `StaticAnswer`), or when a
   submit tool has stored its payload. Checking before the model call means a
   submitted run exits without another model call.
+- The turn budget (`build_turn_budget_middleware`) counts every model call in the
+  run's context and ends the loop deterministically once
+  `pipeline.max_agent_turns` calls were made; the count survives repair
+  re-entries into the loop subgraph because it lives in the context.
 """
 
 from collections.abc import Awaitable, Callable
@@ -158,9 +162,51 @@ def build_loop_exit_middleware():
     return loop_exit_middleware
 
 
+def build_turn_budget_middleware(max_agent_turns: int):
+    """Create middleware that enforces the model-turn budget of a run.
+
+    The count lives in the run's `AgentContext` (`agent_turns`), so the budget
+    spans repair re-entries into the loop subgraph. Before every model call the
+    middleware checks the budget: when `max_agent_turns` model calls were already
+    made, the loop ends deterministically without another model call. The judge
+    node downstream maps the unsubmitted exhausted run to the `NoAnswerPossible`
+    path.
+
+    Parameters:
+        max_agent_turns (int): Maximum number of model calls per run (`pipeline.max_agent_turns`).
+
+    Returns:
+        AgentMiddleware: Middleware observing the loop before every model call.
+    """
+
+    @before_model(can_jump_to=["end"])
+    async def turn_budget_middleware(state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
+        """End the loop when the turn budget is exhausted.
+
+        Parameters:
+            state (AgentState): Current agent state.
+            runtime (Runtime): Runtime whose context holds the turn counter.
+
+        Returns:
+            dict[str, Any] | None: State update with `jump_to: "end"`, or None to continue.
+        """
+        del state
+        context = getattr(runtime, "context", None)
+        if context is None:
+            return None
+        if getattr(context, "agent_turns", 0) >= max_agent_turns:
+            logger.warning("Agent turn budget exhausted; ending the loop deterministically.")
+            return {"jump_to": "end"}
+        context.agent_turns += 1
+        return None
+
+    return turn_budget_middleware
+
+
 __all__: list[str] = [
     "SUBMIT_GATE_DUPLICATE",
     "SUBMIT_GATE_REJECTION",
     "build_loop_exit_middleware",
     "build_submit_gate_middleware",
+    "build_turn_budget_middleware",
 ]
