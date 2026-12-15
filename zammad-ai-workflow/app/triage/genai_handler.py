@@ -104,6 +104,9 @@ class GenAIHandler:
             output_schema=CategorizationResult,
             langfuse_prompt=self.categories_langfuse_prompt,
         )
+        # Categorization chains bound to assembled prompt payloads (see
+        # `categorize_ticket`), built lazily and cached per prompt payload.
+        self._categorization_chain_overrides: dict[tuple[str, str | None, int | None], StructuredAgent] = {}
         self._days_since_request_chain = self._build_chain(
             prompt=prompts["days_since_request"], output_schema=DaysSinceRequestResponse
         )
@@ -123,6 +126,8 @@ class GenAIHandler:
         categories_prompt: str,
         examples: str,
         session_id: str | None = None,
+        system_prompt: str | None = None,
+        langfuse_prompt: PromptClient | None = None,
     ) -> CategorizationResult:
         """Categorize a ticket message into one of the configured categories.
 
@@ -133,17 +138,26 @@ class GenAIHandler:
             categories_prompt: Additional category-specific prompt fragment.
             examples: In-context examples for the categorization prompt.
             session_id: Optional trace session id.
+            system_prompt: Optional assembled classification system prompt overriding the
+                configured `triage` template; None keeps the configured chain.
+            langfuse_prompt: Optional Langfuse prompt reference linked to the categorization
+                trace; used only together with `system_prompt`.
 
         Returns:
             Structured categorization result from the model.
         """
         session_id, config = self._build_runnable_config(session_id=session_id)
+        chain = (
+            self._categorization_chain
+            if system_prompt is None
+            else self._categorization_chain_for(system_prompt, langfuse_prompt)
+        )
 
         try:
             logger.debug("Categorization invocation started", extra={"stage": "categorize_ticket"})
             with propagate_attributes(session_id=session_id, tags=self.tags or None):
                 response: CategorizationResult = await self._ainvoke_structured_agent(
-                    structured_agent=self._categorization_chain,
+                    structured_agent=chain,
                     input={
                         "text": message,
                         "role_description": role_description,
@@ -160,6 +174,31 @@ class GenAIHandler:
             logger.error("Error during GenAI invocation for categorization", exc_info=True)
             classified = classify_provider_error(e)
             raise classified from e
+
+    def _categorization_chain_for(self, system_prompt: str, langfuse_prompt: PromptClient | None) -> StructuredAgent:
+        """Return the categorization chain for an assembled prompt, building and caching it on first use.
+
+        Args:
+            system_prompt: The assembled classification system prompt.
+            langfuse_prompt: Optional Langfuse prompt reference linked to the prompt runnable.
+
+        Returns:
+            A prompt template and agent that return a validated structured response.
+        """
+        key = (
+            system_prompt,
+            langfuse_prompt.name if langfuse_prompt else None,
+            langfuse_prompt.version if langfuse_prompt else None,
+        )
+        chain = self._categorization_chain_overrides.get(key)
+        if chain is None:
+            chain = self._build_chain(
+                prompt=system_prompt,
+                output_schema=CategorizationResult,
+                langfuse_prompt=langfuse_prompt,
+            )
+            self._categorization_chain_overrides[key] = chain
+        return chain
 
     @observe(as_type="span")
     async def extract_days_since_request(

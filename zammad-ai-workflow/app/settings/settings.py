@@ -21,6 +21,7 @@ from .genai import GenAIOpenAISettings, GenAIProviderSettings
 from .guardrails import GuardrailSettings
 from .kafka import KafkaSettings
 from .logging import LoggingSettings
+from .pipeline import PipelineSettings
 from .polling import PollingSettings
 from .preparser import PreparserSettings
 from .prometheus import PrometheusSettings
@@ -127,6 +128,11 @@ class ZammadAISettings(BaseSettings):
     answer: AnswerSettings = Field(
         description="Settings for answer generation step, including prompts and configuration.",
         default_factory=lambda: AnswerSettings(),
+    )
+
+    pipeline: PipelineSettings = Field(
+        description="Budgets for the agentic loop, e.g. maximum model turns and categorize retries.",
+        default_factory=lambda: PipelineSettings(),
     )
 
     log: LoggingSettings = Field(
