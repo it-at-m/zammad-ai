@@ -367,6 +367,42 @@ triage:
     #     label: "latest"
     #     name: "your-usecase/role"
 
+    # Block-based prompt structure (target layout for the agent loop): a shared routing
+    # policy, one knowledge block per category, and the few-shot examples. When set,
+    # every category under `triage.categories` requires a matching `category_blocks`
+    # entry keyed by the exact category name; blocks without a matching category are
+    # ignored with a warning. Each block supports the same string/file/langfuse sources
+    # as prompt_map. The legacy `prompt_map` above stays in place until the legacy
+    # triage chain is retired.
+    # Note: the knowledge prompts are Langfuse-managed and are not committed to this
+    # repository; file paths only resolve when the files are provided locally.
+    # prompt_blocks:
+    #   policy:
+    #     type: "file"
+    #     prompt: "prompts/triage/policy.prompt.md"
+    #   examples:
+    #     type: "file"
+    #     prompt: "prompts/triage/examples.prompt.md"
+    #   category_blocks:
+    #     "Rückerstattung":
+    #       type: "file"
+    #       prompt: "prompts/triage/categories/Rückerstattung.prompt.md"
+    #     "Fragen":
+    #       type: "file"
+    #       prompt: "prompts/triage/categories/Fragen.prompt.md"
+    #     "Anfragen Bearbeitungsstand":
+    #       type: "file"
+    #       prompt: "prompts/triage/categories/Anfragen Bearbeitungsstand.prompt.md"
+    #     "Terminanfragen":
+    #       type: "file"
+    #       prompt: "prompts/triage/categories/Terminanfragen.prompt.md"
+    #     "Änderung Antrag":
+    #       type: "file"
+    #       prompt: "prompts/triage/categories/Änderung Antrag.prompt.md"
+    #     "Zuordnung nicht möglich":
+    #       type: "file"
+    #       prompt: "prompts/triage/categories/Zuordnung nicht möglich.prompt.md"
+
 # ============================================================================
 # Optional Settings
 # ============================================================================

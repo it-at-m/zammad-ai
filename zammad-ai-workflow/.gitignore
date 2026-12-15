@@ -3,3 +3,8 @@ certs/
 data/
 huggingface_cache/
 config/usecases/*.yaml
+
+# Triage knowledge prompts are Langfuse-managed and distributed out-of-band; never commit them.
+prompts/triage/policy.prompt.md
+prompts/triage/categories/
+prompts/triage/categories.prompt.md

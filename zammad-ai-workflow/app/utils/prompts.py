@@ -9,6 +9,7 @@ from langfuse.model import PromptClient
 from yaml import safe_load
 
 from app.observe.langfuse import LangfuseClient, LangfuseError
+from app.settings.answer import FilePromptConfig, LangfusePromptConfig, PromptSourceConfig, StringPromptConfig
 from app.settings.langfuse import LangfusePrompt
 from app.utils.logging import getLogger
 
@@ -72,6 +73,41 @@ def resolve_prompt_source(
             return ResolvedPrompt(content=source)
         case _:
             raise ValueError(f"Unsupported prompt source type: {type(source).__name__}")
+
+
+def resolve_prompt_config(
+    source: PromptSourceConfig,
+    *,
+    langfuse_client: LangfuseClient | None = None,
+) -> ResolvedPrompt:
+    """Resolve a configured prompt source (`string`, `file`, or `langfuse`) to its content.
+
+    Parameters:
+        source (PromptSourceConfig): The configured prompt source model.
+        langfuse_client (LangfuseClient | None): Client used to fetch Langfuse prompts;
+            required only when `source` is a `LangfusePromptConfig`.
+
+    Returns:
+        ResolvedPrompt: The prompt content, its Langfuse version when fetched from
+        Langfuse (else None), and the Langfuse prompt reference for trace linkage
+        (only for Langfuse sources). Jinja2 rendering is the consumer's concern and
+        is deliberately not performed here.
+
+    Raises:
+        LangfuseError: If a Langfuse prompt must be fetched but no client is provided,
+            or the fetch fails.
+        FileNotFoundError: If a file source does not exist.
+        ValueError: If the source type is unsupported.
+    """
+    match source:
+        case StringPromptConfig():
+            return ResolvedPrompt(content=source.prompt)
+        case FilePromptConfig():
+            return ResolvedPrompt(content=load_prompt(source.prompt))
+        case LangfusePromptConfig():
+            return resolve_prompt_source(source.prompt, langfuse_client=langfuse_client)
+        case _:
+            raise ValueError(f"Unsupported prompt source config type: {type(source).__name__}")
 
 
 def extract_frontmatter(content: str) -> tuple[dict[str, Any], str]:
