@@ -87,7 +87,24 @@ async def _generate_query(query_model: BaseChatModel, messages: Sequence[Any]) -
     return ""
 
 
-async def _build_kb_context(runtime: Any, query_model: BaseChatModel, messages: Sequence[Any]) -> str:
+async def build_kb_context(runtime: Any, query_model: BaseChatModel, messages: Sequence[Any]) -> str:
+    """Build the knowledge-base context string for the latest user message.
+
+    Generates a search query from the conversation, retrieves matching documents
+    from the runtime's Qdrant knowledge-base client, and renders them as a
+    formatted context block. Exported for the agentic pipeline, which seeds the
+    knowledge-base context once at graph entry so the knowledge-base middleware
+    skips its own query generation.
+
+    Parameters:
+        runtime (Any): Agent runtime whose context provides the `qdrant_kb_client`.
+        query_model (BaseChatModel): Model used to generate the search query.
+        messages (Sequence[Any]): Conversation messages to derive the query from.
+
+    Returns:
+        str: The formatted knowledge-base context, or an empty-context notice when
+        no query could be generated or no documents were found.
+    """
     query = await _generate_query(query_model, messages)
     if not query:
         query = _latest_user_message(messages)
@@ -166,7 +183,7 @@ def build_knowledgebase_middleware(query_model: BaseChatModel):
             return None
 
         try:
-            context = await _build_kb_context(runtime, query_model, state.get("messages", []))
+            context = await build_kb_context(runtime, query_model, state.get("messages", []))
             runtime.context.knowledgebase_context = context
             return {"messages": [SystemMessage(content=context)]}
         except Exception:
