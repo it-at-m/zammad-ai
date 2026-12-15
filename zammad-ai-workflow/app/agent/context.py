@@ -6,6 +6,9 @@ submit gate and the deterministic loop exit read.
 Contract:
 
 - `route_request` writes: `category`, `action`, `categorization`, `categorize_attempts`.
+- `route_request` reads: `user_text` (the prepared classifier input the facade sets
+  before the loop starts) and `session_id` (the Langfuse session id forwarded to
+  the categorize and extraction sub-calls).
 - Submit gate (middleware) reads: `category` and `action` — `submit_answer` /
   `submit_no_answer` / `submit_triage` tool calls are rejected until a successful
   `route_request` call has set both, and rejected again once a result was submitted.
@@ -44,6 +47,20 @@ class AgentContext(AnswerAgentContext):
 
     _submit_lock: Lock = PrivateAttr(default_factory=Lock)
 
+    user_text: str | None = Field(
+        default=None,
+        description=(
+            "Prepared ticket message (preparsed, attachments resolved, truncated) set by the "
+            "facade before the loop starts; read by `route_request` as the classifier input."
+        ),
+    )
+    session_id: str | None = Field(
+        default=None,
+        description=(
+            "Langfuse session id for this run; forwarded by `route_request` to the categorize "
+            "and extraction sub-calls so all attempts share one Langfuse session."
+        ),
+    )
     category: Category | None = Field(
         default=None,
         description=(

@@ -1,0 +1,361 @@
+"""Tests for the agentic loop route_request tool."""
+
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from langchain.agents import create_agent
+from langchain.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from pydantic import Field
+
+from app.agent.context import AgentContext
+from app.agent.middleware import build_loop_exit_middleware, build_submit_gate_middleware
+from app.agent.prompts import RoutingPrompts
+from app.agent.routing import ROUTE_TOOL_NAME, build_route_tool
+from app.agent.tools import build_submit_tools
+from app.errors import GenAITimeoutError, TriageCategoryWrongError, TriageError
+from app.models.answer import AnswerCandidate
+from app.models.triage import CategorizationResult
+from app.settings.triage import Action, ActionTypes, Category
+
+VALID_RESPONSE = "x" * 200
+VALID_SUBJECT = "x" * 50
+USER_TEXT = "Mein Ausweis ist abgelaufen."
+SESSION_ID = "session-1"
+
+NO_CATEGORY = Category(name="Sonstiges")
+NO_ACTION = Action(name="No Action", description="d", type=ActionTypes.NoAction)
+ACTIONS_BY_NAME: dict[str, Action] = {
+    "AI Answer": Action(name="AI Answer", description="d", type=ActionTypes.AIAnswer),
+    "No Action": NO_ACTION,
+}
+CATEGORIES: list[Category] = [Category(name="Ausweis"), NO_CATEGORY]
+
+
+class FakeAssembler:
+    """Fake prompt assembler returning a fixed composed payload."""
+
+    def __init__(self) -> None:
+        """Initialize the call counter."""
+        self.assemble_calls = 0
+
+    def assemble(self) -> RoutingPrompts:
+        """Return the fixed composed prompt payload and count the call."""
+        self.assemble_calls += 1
+        return RoutingPrompts(
+            system_prompt="system",
+            role_description="role",
+            categories_prompt="categories",
+            examples="examples",
+        )
+
+
+class FakeGenAIHandler:
+    """Fake categorize sub-call scripting results and counting invocations."""
+
+    def __init__(self, results: list[Any]) -> None:
+        """Initialize the handler with the scripted results."""
+        self.results = list(results)
+        self.calls: list[dict[str, Any]] = []
+
+    async def categorize_ticket(
+        self,
+        *,
+        message: str,
+        role_description: str,
+        categories: Any,
+        categories_prompt: str,
+        examples: str,
+        session_id: str | None = None,
+    ) -> Any:
+        """Record the invocation and return the next scripted result or raise it."""
+        self.calls.append(
+            {
+                "message": message,
+                "role_description": role_description,
+                "categories": categories,
+                "categories_prompt": categories_prompt,
+                "examples": examples,
+                "session_id": session_id,
+            }
+        )
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+class FakeResolver:
+    """Fake action-rule resolver recording calls and returning a fixed action name."""
+
+    def __init__(self, action_name: str = "AI Answer") -> None:
+        """Initialize the resolver with the scripted action name."""
+        self.action_name = action_name
+        self.calls: list[tuple[CategorizationResult, str, str | None]] = []
+
+    async def resolve_action(
+        self, categorization_result: CategorizationResult, message: str, session_id: str | None = None
+    ) -> str:
+        """Record the invocation and return the scripted action name."""
+        self.calls.append((categorization_result, message, session_id))
+        return self.action_name
+
+
+def categorization(category_name: str | None, confidence: float = 0.9) -> CategorizationResult:
+    """Build a categorization result for the given category name."""
+    return CategorizationResult(
+        category=Category(name=category_name) if category_name else None,
+        reasoning="because",
+        confidence=confidence,
+    )
+
+
+def make_context(**overrides: Any) -> AgentContext:
+    """Build an AgentContext without validation for direct tool invocation."""
+    values: dict[str, Any] = {
+        "qdrant_kb_client": SimpleNamespace(),
+        "dlf_client": None,
+        "user_text": USER_TEXT,
+        "session_id": SESSION_ID,
+    }
+    values.update(overrides)
+    return AgentContext.model_construct(**values)
+
+
+def make_runtime(context: AgentContext) -> Any:
+    """Build a minimal tool runtime carrying the given context."""
+    return SimpleNamespace(context=context)
+
+
+def build_tool(handler: FakeGenAIHandler, resolver: FakeResolver, *, max_attempts: int = 3) -> Any:
+    """Build the route_request tool wired to the given fakes."""
+    return build_route_tool(
+        genai_handler=handler,
+        assembler=FakeAssembler(),
+        action_resolver=resolver,
+        categories=CATEGORIES,
+        actions_by_name=ACTIONS_BY_NAME,
+        no_category=NO_CATEGORY,
+        no_action=NO_ACTION,
+        max_categorize_attempts=max_attempts,
+    )
+
+
+@pytest.mark.asyncio
+async def test_route_request_success_writes_context() -> None:
+    """A valid categorization binds the configured category, resolves the action, and stores the outcome."""
+    handler = FakeGenAIHandler([categorization("Ausweis")])
+    resolver = FakeResolver()
+    route_tool = build_tool(handler, resolver)
+    context = make_context()
+
+    result = await route_tool.coroutine(runtime=make_runtime(context))
+
+    assert context.category is not None and context.category.name == "Ausweis"
+    assert context.action is ACTIONS_BY_NAME["AI Answer"]
+    assert context.categorization is not None and context.categorization.confidence == 0.9
+    assert context.categorize_attempts == 1
+    assert len(handler.calls) == 1
+    assert handler.calls[0]["message"] == USER_TEXT
+    assert handler.calls[0]["session_id"] == SESSION_ID
+    assert handler.calls[0]["role_description"] == "role"
+    assert len(resolver.calls) == 1
+    assert resolver.calls[0][1] == USER_TEXT
+    assert resolver.calls[0][2] == SESSION_ID
+    assert "Ausweis" in result
+
+
+@pytest.mark.asyncio
+async def test_route_request_retries_invalid_category_then_succeeds() -> None:
+    """An invalid predicted category consumes one attempt and retries within the same tool call."""
+    handler = FakeGenAIHandler([categorization("Unbekannt"), categorization("Ausweis", confidence=0.8)])
+    resolver = FakeResolver()
+    route_tool = build_tool(handler, resolver)
+    context = make_context()
+
+    await route_tool.coroutine(runtime=make_runtime(context))
+
+    assert len(handler.calls) == 2
+    assert context.categorize_attempts == 2
+    assert context.category is not None and context.category.name == "Ausweis"
+    assert context.categorization is not None and context.categorization.confidence == 0.8
+    assert len(resolver.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_route_request_raises_after_exhausted_attempts() -> None:
+    """Exhausting the categorize budget raises the category-wrong error with the last confidence."""
+    handler = FakeGenAIHandler([categorization("Unbekannt", 0.4), categorization("Unbekannt", 0.3)])
+    resolver = FakeResolver()
+    route_tool = build_tool(handler, resolver, max_attempts=2)
+    context = make_context()
+
+    with pytest.raises(TriageCategoryWrongError) as excinfo:
+        await route_tool.coroutine(runtime=make_runtime(context))
+
+    assert excinfo.value.confidence == 0.3
+    assert context.categorize_attempts == 2
+    assert context.category is None
+    assert context.action is None
+    assert resolver.calls == []
+
+
+@pytest.mark.asyncio
+async def test_route_request_empty_message_falls_back_without_genai() -> None:
+    """An empty prepared message resolves to no-category and no-action without any GenAI call."""
+    handler = FakeGenAIHandler([])
+    resolver = FakeResolver()
+    route_tool = build_tool(handler, resolver)
+    context = make_context(user_text="   ")
+
+    result = await route_tool.coroutine(runtime=make_runtime(context))
+
+    assert handler.calls == []
+    assert resolver.calls == []
+    assert context.categorize_attempts == 0
+    assert context.category == NO_CATEGORY
+    assert context.action == NO_ACTION
+    assert context.categorization is not None and context.categorization.confidence == 1.0
+    assert "Sonstiges" in result
+
+
+@pytest.mark.asyncio
+async def test_route_request_genai_error_raises_retryable_triage_error() -> None:
+    """A provider error during categorization raises a retryable triage error without consuming an attempt."""
+    handler = FakeGenAIHandler([GenAITimeoutError("provider down")])
+    resolver = FakeResolver()
+    route_tool = build_tool(handler, resolver)
+    context = make_context()
+
+    with pytest.raises(TriageError) as excinfo:
+        await route_tool.coroutine(runtime=make_runtime(context))
+
+    assert excinfo.value.retryable is True
+    assert context.categorize_attempts == 0
+    assert context.category is None
+
+
+@pytest.mark.asyncio
+async def test_route_request_no_category_skips_resolver() -> None:
+    """A predicted no-category resolves to the no-action without consulting the action rules."""
+    handler = FakeGenAIHandler([categorization("Sonstiges")])
+    resolver = FakeResolver()
+    route_tool = build_tool(handler, resolver)
+    context = make_context()
+
+    await route_tool.coroutine(runtime=make_runtime(context))
+
+    assert resolver.calls == []
+    assert context.category == NO_CATEGORY
+    assert context.action == NO_ACTION
+
+
+@pytest.mark.asyncio
+async def test_route_request_unknown_action_name_falls_back_to_no_action() -> None:
+    """An unknown resolver action name falls back to the configured no-action."""
+    handler = FakeGenAIHandler([categorization("Ausweis")])
+    resolver = FakeResolver(action_name="Mystery Action")
+    route_tool = build_tool(handler, resolver)
+    context = make_context()
+
+    await route_tool.coroutine(runtime=make_runtime(context))
+
+    assert context.action == NO_ACTION
+
+
+@pytest.mark.asyncio
+async def test_route_request_accumulates_attempts_across_calls() -> None:
+    """The categorize budget is shared across all route_request calls of a run."""
+    handler = FakeGenAIHandler([categorization("Unbekannt"), categorization("Ausweis"), categorization("Ausweis")])
+    resolver = FakeResolver()
+    route_tool = build_tool(handler, resolver)
+    context = make_context()
+
+    await route_tool.coroutine(runtime=make_runtime(context))
+    await route_tool.coroutine(runtime=make_runtime(context))
+
+    assert context.categorize_attempts == 3
+    assert len(handler.calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_route_request_budget_shared_across_calls() -> None:
+    """A further route call raises the category-wrong error once the run's budget is spent."""
+    handler = FakeGenAIHandler([categorization("Ausweis")])
+    resolver = FakeResolver()
+    route_tool = build_tool(handler, resolver, max_attempts=1)
+    context = make_context()
+
+    await route_tool.coroutine(runtime=make_runtime(context))
+
+    with pytest.raises(TriageCategoryWrongError) as excinfo:
+        await route_tool.coroutine(runtime=make_runtime(context))
+
+    assert excinfo.value.confidence == 0.9
+    assert len(handler.calls) == 1
+
+
+# --- End-to-end through the agent graph ---
+
+
+class ScriptedChatModel(GenericFakeChatModel):
+    """Fake chat model that ignores tool binding, replays scripted messages, and counts model calls."""
+
+    calls: list[int] = Field(default_factory=list)
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> "ScriptedChatModel":
+        """Return the model itself so the scripted messages stay in control."""
+        del tools, kwargs
+        return self
+
+    def _generate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> Any:
+        """Record one model call and return the next scripted message."""
+        self.calls.append(len(self.calls) + 1)
+        return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+def tool_call(name: str, call_id: str, **args: Any) -> dict[str, Any]:
+    """Build a tool call dict for scripted AIMessages."""
+    return {"name": name, "args": args, "id": call_id}
+
+
+@pytest.mark.asyncio
+async def test_loop_route_unlocks_submit_gate() -> None:
+    """A scripted run: route_request resolves the routing and the submit gate lets the submit through."""
+    handler = FakeGenAIHandler([categorization("Ausweis")])
+    resolver = FakeResolver()
+    route_tool = build_tool(handler, resolver)
+    script = [
+        AIMessage(content="", tool_calls=[tool_call(ROUTE_TOOL_NAME, "c1")]),
+        AIMessage(
+            content="",
+            tool_calls=[tool_call("submit_answer", "c2", response=VALID_RESPONSE, documents=[], subject=VALID_SUBJECT)],
+        ),
+        AIMessage(content="", tool_calls=[tool_call(ROUTE_TOOL_NAME, "c3")]),
+    ]
+    context = make_context()
+    model = ScriptedChatModel(messages=iter(script))
+    agent = create_agent(
+        model=model,
+        system_prompt="test loop",
+        tools=[route_tool, *build_submit_tools()],
+        context_schema=AgentContext,
+        middleware=[build_submit_gate_middleware(), build_loop_exit_middleware()],
+    )
+
+    result = await agent.ainvoke({"messages": [HumanMessage(content="Bitte helfen")]}, context=context)
+
+    # The exit prevents the third model call after the submit.
+    assert len(model.calls) == 2
+    assert context.category is not None and context.category.name == "Ausweis"
+    assert context.action is not None and context.action.type == ActionTypes.AIAnswer
+    stored = context.submitted_answer
+    assert isinstance(stored, AnswerCandidate)
+    route_messages = [
+        message
+        for message in result["messages"]
+        if isinstance(message, ToolMessage) and message.name == ROUTE_TOOL_NAME
+    ]
+    assert len(route_messages) == 1
+    assert "Ausweis" in route_messages[0].content

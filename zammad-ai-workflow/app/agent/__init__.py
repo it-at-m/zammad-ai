@@ -3,17 +3,22 @@
 from .context import AgentContext
 from .middleware import build_loop_exit_middleware, build_submit_gate_middleware
 from .prompts import RoutingPromptAssembler, RoutingPrompts
+from .routing import ROUTE_TOOL_NAME, ActionRuleResolver, TicketCategorizer, build_route_tool
 from .service import AgentService, PipelineResult
 from .tools import SUBMIT_TOOL_NAMES, build_submit_tools
 
 __all__: list[str] = [
     "AgentContext",
     "AgentService",
+    "ActionRuleResolver",
     "PipelineResult",
+    "ROUTE_TOOL_NAME",
     "RoutingPromptAssembler",
     "RoutingPrompts",
     "SUBMIT_TOOL_NAMES",
+    "TicketCategorizer",
     "build_loop_exit_middleware",
+    "build_route_tool",
     "build_submit_gate_middleware",
     "build_submit_tools",
 ]
