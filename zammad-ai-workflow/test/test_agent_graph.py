@@ -144,6 +144,7 @@ def build_graph(
     format_calls: list[AnswerCandidate],
     *,
     max_repairs: int = 1,
+    max_turns: int = 10,
     ai_answer_disclaimer: str | None = None,
 ) -> Any:
     """Build the full agent graph wired to the given fakes."""
@@ -155,6 +156,7 @@ def build_graph(
         judge_handler=judge,
         repair_prompt=REPAIR_PROMPT,
         max_repairs=max_repairs,
+        max_agent_turns=max_turns,
         format_answer=make_format_answer(format_calls),
         ai_answer_disclaimer=ai_answer_disclaimer,
         zammad_base_url="https://zammad.example",
@@ -517,6 +519,7 @@ async def test_graph_turn_budget_exhaustion_maps_to_no_answer() -> None:
         judge,
         kb_calls,
         format_calls,
+        max_turns=2,
     )
     context = make_context()
 
@@ -525,6 +528,41 @@ async def test_graph_turn_budget_exhaustion_maps_to_no_answer() -> None:
     stored = context.submitted_answer
     assert isinstance(stored, NoAnswerPossible)
     assert "turn budget" in stored.reasoning
+    assert "without submitting" not in stored.reasoning
+    assert model.calls == [1, 2]
+    assert context.agent_turns == 2
+    assert judge.calls == []
+    assert format_calls == []
+
+
+@pytest.mark.asyncio
+async def test_graph_missing_submission_gets_distinct_reasoning() -> None:
+    """A run the model ended without a submit call is distinguished from turn-budget exhaustion."""
+    handler = FakeGenAIHandler([categorization("Ausweis")])
+    route_tool = build_route_tool_with_fakes(handler, FakeResolver())
+    model = ScriptedChatModel(
+        messages=iter(
+            [
+                AIMessage(content="", tool_calls=[tool_call(ROUTE_TOOL_NAME, "c1")]),
+                AIMessage(content="I could not complete the request."),
+            ]
+        )
+    )
+    guardrails = FakeGuardrails(input_results=[True])
+    judge = FakeJudge([])
+    kb_calls: list[int] = []
+    format_calls: list[AnswerCandidate] = []
+    graph = build_graph(
+        build_loop(model, [route_tool, *build_submit_tools()]), guardrails, judge, kb_calls, format_calls
+    )
+    context = make_context()
+
+    await graph.ainvoke({"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context)
+
+    stored = context.submitted_answer
+    assert isinstance(stored, NoAnswerPossible)
+    assert "without submitting" in stored.reasoning
+    assert "exhausted" not in stored.reasoning
     assert model.calls == [1, 2]
     assert context.agent_turns == 2
     assert judge.calls == []

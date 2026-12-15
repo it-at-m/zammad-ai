@@ -67,7 +67,7 @@ from app.errors import (
     TriageError,
 )
 from app.models.answer import AnswerCandidate, DocumentDict, JudgeResult, NoAnswerPossible, StaticAnswer
-from app.settings.triage import ActionTypes
+from app.settings.triage import Action, ActionTypes
 from app.utils.logging import getLogger
 
 logger: Logger = getLogger("zammad-ai.agent.graph")
@@ -87,6 +87,11 @@ GUARDRAIL_TOXICITY_LABELS: list[str] = [
 
 TURN_BUDGET_EXHAUSTED_REASONING: str = (
     "No answer was generated because the agent turn budget was exhausted before the agent submitted a final answer."
+)
+
+MISSING_SUBMISSION_REASONING: str = (
+    "No answer was generated because the agent ended the run without submitting a final answer, "
+    "although turn budget was still available."
 )
 
 KBContextBuilder = Callable[[Any, BaseChatModel, Sequence[Any]], Awaitable[str]]
@@ -320,46 +325,62 @@ def build_kb_seed_node(
     return kb_seed_node
 
 
-def _synthesize_deterministic_answer(context: AgentContext) -> StaticAnswer | NoAnswerPossible:
-    """Synthesize the answer payload for runs that ended without a submit call.
-
-    Mirrors the deterministic branches of the legacy `ActionService.get_answer`:
-    a `NoAction` resolves to `NoAnswerPossible` with the legacy reasoning text, a
-    `StaticAnswer` resolves to the configured static text, and an unsubmitted
-    `AIAnswer` run (turn budget exhausted) maps to the `NoAnswerPossible` path.
+def _no_action_answer(action: Action, category_name: str) -> NoAnswerPossible:
+    """Build the legacy no-answer payload for a `NoAction` action.
 
     Parameters:
-        context (AgentContext): The run's agent context holding the routing outcome.
+        action (Action): The resolved no-action.
+        category_name (str): Name of the resolved category for the reasoning text.
 
     Returns:
-        StaticAnswer | NoAnswerPossible: The deterministic answer payload.
+        NoAnswerPossible: The deterministic no-answer payload with the legacy text.
+    """
+    return NoAnswerPossible(
+        reasoning=(
+            f"No answer was generated because the selected action '{action.name}' is configured as NoAction. "
+            f"The triage category was '{category_name}', so the ticket should not receive an automated answer."
+        )
+    )
+
+
+def _static_answer(action: Action) -> StaticAnswer:
+    """Build the configured static answer payload.
+
+    Parameters:
+        action (Action): The resolved static-answer action carrying the configured text.
+
+    Returns:
+        StaticAnswer: The deterministic static answer payload.
 
     Raises:
-        TriageError: If no action was resolved for the run.
-        ActionExecutionError: If the static answer action misses its answer text or
-            the action type is unknown.
+        ActionExecutionError: If the static answer action misses its answer text.
     """
-    action = context.action
-    if action is None:
-        raise TriageError("No action was resolved for the run", retryable=False)
-    category_name: str = context.category.name if context.category is not None else ""
-    if action.type == ActionTypes.NoAction:
-        return NoAnswerPossible(
-            reasoning=(
-                f"No answer was generated because the selected action '{action.name}' is configured as NoAction. "
-                f"The triage category was '{category_name}', so the ticket should not receive an automated answer."
-            )
+    if not action.answer:
+        raise ActionExecutionError(
+            f"StaticAnswer action {action.name} is missing the 'answer' field",
+            retryable=False,
         )
-    if action.type == ActionTypes.StaticAnswer:
-        if not action.answer:
-            raise ActionExecutionError(
-                f"StaticAnswer action {action.name} is missing the 'answer' field",
-                retryable=False,
-            )
-        return StaticAnswer(response=action.answer)
-    if action.type != ActionTypes.AIAnswer:
-        raise ActionExecutionError(f"Unknown action type: {action.type}", retryable=False)
-    return NoAnswerPossible(reasoning=TURN_BUDGET_EXHAUSTED_REASONING)
+    return StaticAnswer(response=action.answer)
+
+
+def _unsubmitted_answer(context: AgentContext, max_agent_turns: int) -> NoAnswerPossible:
+    """Build the no-answer payload for an `AIAnswer` run that ended without a submission.
+
+    The run can reach the judge without a submitted payload either because the turn
+    budget was exhausted or because the model ended its turn without calling a
+    submit tool; the reasoning states the actual cause.
+
+    Parameters:
+        context (AgentContext): The run's agent context holding the turn counter.
+        max_agent_turns (int): Maximum number of model calls per run
+            (`pipeline.max_agent_turns`).
+
+    Returns:
+        NoAnswerPossible: The no-answer payload for the unsubmitted run.
+    """
+    if context.agent_turns >= max_agent_turns:
+        return NoAnswerPossible(reasoning=TURN_BUDGET_EXHAUSTED_REASONING)
+    return NoAnswerPossible(reasoning=MISSING_SUBMISSION_REASONING)
 
 
 JudgeRoute = Literal["agent_loop", "format"]
@@ -386,17 +407,22 @@ def build_judge_node(
     judge_handler: AnswerJudge | None,
     repair_prompt: str,
     max_repairs: int,
+    max_agent_turns: int,
 ) -> GraphNode:
     """Build the judge node with the repair edge back into the loop.
 
-    For an `AnswerCandidate` the node judges the drafted answer: a passed judgment
-    continues to the format node; a failed judgment with repairs left appends the
-    formatted repair message to the conversation (keeping the full history), clears
-    the submitted payload so the submit gate accepts a corrected submission, and
-    routes back into the loop; a failed judgment with the repairs exhausted
-    disables auto-publish and continues. `NoAnswerPossible` payloads and
-    deterministic outcomes skip judging entirely, mirroring the legacy
-    `_judge_and_repair` bounds.
+    The configured deterministic actions are resolved first, mirroring the legacy
+    `ActionService.get_answer`: a `NoAction` resolves to `NoAnswerPossible` and a
+    `StaticAnswer` resolves to the configured static text without model
+    involvement, ignoring any payload a concurrent submit may have stored. For an
+    `AIAnswer` action the node judges the submitted `AnswerCandidate`: a passed
+    judgment continues to the format node; a failed judgment with repairs left
+    appends the formatted repair message to the conversation (keeping the full
+    history), clears the submitted payload so the submit gate accepts a corrected
+    submission, and routes back into the loop; a failed judgment with the repairs
+    exhausted disables auto-publish and continues. An `AIAnswer` run without a
+    submission maps to the `NoAnswerPossible` path, distinguishing an exhausted
+    turn budget from a run the model ended without a submit call.
 
     Parameters:
         judge_handler (AnswerJudge | None): The judge to evaluate with; None skips
@@ -405,9 +431,12 @@ def build_judge_node(
             question, category, answer, judgment reasoning, and repair instructions.
         max_repairs (int): Maximum number of repair re-entries per run
             (`answer.judge.max_repairs`).
+        max_agent_turns (int): Maximum number of model calls per run
+            (`pipeline.max_agent_turns`), used to distinguish turn-budget
+            exhaustion from a missing submission.
 
     Returns:
-        Callable[[AgentGraphState], Awaitable[Any]]: The `judge` node.
+        GraphNode: The `judge` node.
     """
 
     async def judge_node(state: AgentGraphState) -> Command[JudgeRoute] | None:
@@ -419,13 +448,29 @@ def build_judge_node(
         Returns:
             Command[JudgeRoute] | None: A command routing back into the loop for the
             next repair, or to the format node to continue.
+
+        Raises:
+            TriageError: If no action was resolved for the run.
+            ActionExecutionError: If the action type is unknown.
         """
         runtime = get_runtime(AgentContext)
         context = runtime.context
-        payload = context.submitted_answer
+        action = context.action
+        if action is None:
+            raise TriageError("No action was resolved for the run", retryable=False)
+        if action.type == ActionTypes.NoAction:
+            category_name: str = context.category.name if context.category is not None else ""
+            context.submitted_answer = _no_action_answer(action, category_name)
+            return _judge_route("format")
+        if action.type == ActionTypes.StaticAnswer:
+            context.submitted_answer = _static_answer(action)
+            return _judge_route("format")
+        if action.type != ActionTypes.AIAnswer:
+            raise ActionExecutionError(f"Unknown action type: {action.type}", retryable=False)
 
+        payload = context.submitted_answer
         if payload is None:
-            context.submitted_answer = _synthesize_deterministic_answer(context)
+            context.submitted_answer = _unsubmitted_answer(context, max_agent_turns)
             return _judge_route("format")
         if isinstance(payload, NoAnswerPossible):
             return _judge_route("format")
@@ -645,6 +690,7 @@ def build_agent_graph(
     judge_handler: AnswerJudge | None,
     repair_prompt: str,
     max_repairs: int,
+    max_agent_turns: int,
     format_answer: FormatAnswer,
     ai_answer_disclaimer: str | None,
     zammad_base_url: str,
@@ -668,6 +714,9 @@ def build_agent_graph(
             judging.
         repair_prompt (str): Resolved repair prompt template.
         max_repairs (int): Maximum number of repair re-entries per run.
+        max_agent_turns (int): Maximum number of model calls per run, used by the
+            judge node to distinguish turn-budget exhaustion from a missing
+            submission.
         format_answer (FormatAnswer): Format chain callable for the final answer.
         ai_answer_disclaimer (str | None): Disclaimer prepended to the response.
         zammad_base_url (str): Configured Zammad base URL for knowledge-base links.
@@ -684,7 +733,7 @@ def build_agent_graph(
     builder.add_node("kb_seed", build_kb_seed_node(kb_context_builder, query_model))
     # The judge node's Command annotation targets this node name; keep both in sync.
     builder.add_node("agent_loop", loop)
-    builder.add_node("judge", build_judge_node(judge_handler, repair_prompt, max_repairs))
+    builder.add_node("judge", build_judge_node(judge_handler, repair_prompt, max_repairs, max_agent_turns))
     builder.add_node(
         "format",
         build_format_node(
