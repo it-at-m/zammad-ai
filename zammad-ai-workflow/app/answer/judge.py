@@ -102,5 +102,6 @@ class JudgeHandler:
         config: RunnableConfig = self.langfuse_client.build_config(
             session_id=resolved_session_id,
             langfuse_prompt=self.langfuse_prompt,
+            run_name="judge_answer",
         )
         return resolved_session_id, config

@@ -8,8 +8,8 @@ with deterministic nodes:
   when the input is blocked, so the ActionService blocked-answer handling keeps
   working unchanged.
 - `kb_seed` seeds the knowledge-base context once at entry through the injected
-  builder (in production `_build_kb_context` from `app.answer.middleware`), so the
-  loop's knowledge-base middleware skips its own query generation.
+  builder (in production `build_kb_context` from `app.agent.context_middleware`), so
+  the loop's knowledge-base middleware skips its own query generation.
 - `agent_loop` is the `create_agent` loop built by `build_agent_loop`, embedded as
   a subgraph node; its submit gate, deterministic loop exit, and turn budget end
   the run independently of model behavior.
@@ -49,16 +49,16 @@ from langgraph.types import Command
 from typing_extensions import TypedDict
 
 from app.agent.context import AgentContext
-from app.agent.middleware import (
-    build_loop_exit_middleware,
-    build_submit_gate_middleware,
-    build_turn_budget_middleware,
-)
-from app.answer.middleware import (
+from app.agent.context_middleware import (
     KB_CONTEXT_EMPTY,
     KB_CONTEXT_HEADER,
     build_context_trimming_middleware,
     build_knowledgebase_middleware,
+)
+from app.agent.middleware import (
+    build_loop_exit_middleware,
+    build_submit_gate_middleware,
+    build_turn_budget_middleware,
 )
 from app.errors import (
     ActionExecutionError,
@@ -92,6 +92,10 @@ TURN_BUDGET_EXHAUSTED_REASONING: str = (
 MISSING_SUBMISSION_REASONING: str = (
     "No answer was generated because the agent ended the run without submitting a final answer, "
     "although turn budget was still available."
+)
+
+MISSING_ROUTING_REASONING: str = (
+    "No answer was generated because the agent ended the run without resolving a category and action."
 )
 
 KBContextBuilder = Callable[[Any, BaseChatModel, Sequence[Any]], Awaitable[str]]
@@ -161,13 +165,29 @@ class AgentGraphState(TypedDict):
     conversation flows back into the outer state and a repair message appended by
     the judge node is visible to the re-entered loop.
 
+    The remaining keys are observability echoes: the fixed nodes transport their
+    results through the run's `AgentContext`, which a graph trace cannot see, so
+    each node also mirrors a human-readable outcome into the state. Without them
+    LangGraph records `None` as the node output and Langfuse shows the step as
+    `undefined`.
+
     Attributes:
         messages (list[AnyMessage]): The conversation messages shared with the loop.
         repairs_used (int): Number of repair re-entries the judge node has issued.
+        input_guardrails (str): Outcome of the entry guardrail evaluation.
+        kb_seed (str): The seeded knowledge-base context, or a skip note.
+        judge_outcome (str): Outcome of the judge node for this visit.
+        formatted_answer (str): The formatted answer text, or a skip note.
+        response_guardrails (str): Outcome of the response guardrail evaluation.
     """
 
     messages: Annotated[list[AnyMessage], add_messages]
     repairs_used: int
+    input_guardrails: str
+    kb_seed: str
+    judge_outcome: str
+    formatted_answer: str
+    response_guardrails: str
 
 
 def build_agent_loop(
@@ -252,7 +272,8 @@ def build_guardrails_input_node(guardrail_service: GuardrailEvaluator) -> GraphN
             state (AgentGraphState): Current graph state (unused).
 
         Returns:
-            dict[str, Any] | None: None; the node only performs the entry check.
+            dict[str, Any]: State update echoing the guardrail outcome, so the
+            trace shows the step's output.
 
         Raises:
             TriageError: If the guardrail evaluation fails; retryable.
@@ -273,7 +294,7 @@ def build_guardrails_input_node(guardrail_service: GuardrailEvaluator) -> GraphN
         if guardrail_service.settings.enabled and guardrail_service.settings.block_on_high_risk and not result:
             logger.warning("Input blocked by guardrails at the graph entry.")
             raise GuardrailBlockedError("Input failed safety checks", retryable=False)
-        return None
+        return {"input_guardrails": "passed"}
 
     return guardrails_input_node
 
@@ -307,26 +328,26 @@ def build_kb_seed_node(
                 messages for the query generation.
 
         Returns:
-            dict[str, Any] | None: Message update with the seeded context, or None
-            when the context was already seeded.
+            dict[str, Any]: Message update with the seeded context and the `kb_seed`
+            echo for the trace; the echo alone when the context was already seeded.
         """
         runtime = get_runtime(AgentContext)
         context = runtime.context
         if context.knowledgebase_context:
-            return None
+            return {"kb_seed": "skipped: knowledge-base context already seeded"}
         try:
             built: str = await kb_context_builder(runtime, query_model, state.get("messages", []))
         except Exception:
             logger.error("Failed to build the knowledge-base context at the graph entry.", exc_info=True)
             built = KB_CONTEXT_HEADER + "\n\n" + KB_CONTEXT_EMPTY
         context.knowledgebase_context = built
-        return {"messages": [SystemMessage(content=built)]}
+        return {"messages": [SystemMessage(content=built)], "kb_seed": built}
 
     return kb_seed_node
 
 
-def _no_action_answer(action: Action, category_name: str) -> NoAnswerPossible:
-    """Build the legacy no-answer payload for a `NoAction` action.
+def no_action_answer(action: Action, category_name: str) -> NoAnswerPossible:
+    """Build the deterministic no-answer payload for a `NoAction` action.
 
     Parameters:
         action (Action): The resolved no-action.
@@ -389,6 +410,7 @@ JudgeRoute = Literal["agent_loop", "format"]
 def _judge_route(
     target: JudgeRoute,
     update: dict[str, Any] | None = None,
+    outcome: str = "",
 ) -> Command[JudgeRoute]:
     """Build the routing command to the given judge successor node.
 
@@ -396,11 +418,13 @@ def _judge_route(
         target (JudgeRoute): The node to route to (`agent_loop` for a repair
             re-entry, `format` to continue).
         update (dict[str, Any] | None): State update applied with the command.
+        outcome (str): Human-readable judge outcome echoed into the state so the
+            trace shows what the judge decided.
 
     Returns:
         Command[JudgeRoute]: The routing command.
     """
-    return Command[JudgeRoute](goto=target, update=update)
+    return Command[JudgeRoute](goto=target, update={**(update or {}), "judge_outcome": outcome})
 
 
 def build_judge_node(
@@ -457,29 +481,31 @@ def build_judge_node(
         context = runtime.context
         action = context.action
         if action is None:
-            raise TriageError("No action was resolved for the run", retryable=False)
+            context.submitted_answer = NoAnswerPossible(reasoning=MISSING_ROUTING_REASONING)
+            return _judge_route("format", outcome="no routing outcome; no-answer fallback generated")
         if action.type == ActionTypes.NoAction:
             category_name: str = context.category.name if context.category is not None else ""
-            context.submitted_answer = _no_action_answer(action, category_name)
-            return _judge_route("format")
+            context.submitted_answer = no_action_answer(action, category_name)
+            return _judge_route("format", outcome=f"resolved NoAction action '{action.name}'; no answer generated")
         if action.type == ActionTypes.StaticAnswer:
             context.submitted_answer = _static_answer(action)
-            return _judge_route("format")
+            return _judge_route("format", outcome=f"resolved StaticAnswer action '{action.name}'")
         if action.type != ActionTypes.AIAnswer:
             raise ActionExecutionError(f"Unknown action type: {action.type}", retryable=False)
 
         payload = context.submitted_answer
         if payload is None:
-            context.submitted_answer = _unsubmitted_answer(context, max_agent_turns)
-            return _judge_route("format")
+            unsubmitted = _unsubmitted_answer(context, max_agent_turns)
+            context.submitted_answer = unsubmitted
+            return _judge_route("format", outcome=f"no submission; {unsubmitted.reasoning}")
         if isinstance(payload, NoAnswerPossible):
-            return _judge_route("format")
+            return _judge_route("format", outcome="answer payload is already a no-answer result")
         if not isinstance(payload, AnswerCandidate):
-            return _judge_route("format")
+            return _judge_route("format", outcome=f"unsupported answer payload type {type(payload).__name__}")
 
         payload.auto_publish = True
         if judge_handler is None:
-            return _judge_route("format")
+            return _judge_route("format", outcome="judging disabled; keeping the submitted payload")
 
         judgment: JudgeResult = await judge_handler.judge_answer(
             question=context.user_text or "",
@@ -488,13 +514,16 @@ def build_judge_node(
         )
         if judgment.passed:
             logger.debug("Answer passed judgment without need for repair.")
-            return _judge_route("format")
+            return _judge_route("format", outcome="judgment passed")
 
         repairs_used: int = state.get("repairs_used", 0)
         if repairs_used >= max_repairs:
             logger.debug(f"Answer failed judgment after {repairs_used} repairs; auto-publish disabled.")
             payload.auto_publish = False
-            return _judge_route("format")
+            return _judge_route(
+                "format",
+                outcome=f"judgment failed; {repairs_used} repairs exhausted; auto-publish disabled",
+            )
 
         repair_message = HumanMessage(
             content=repair_prompt.format(
@@ -510,6 +539,7 @@ def build_judge_node(
         return _judge_route(
             "agent_loop",
             update={"messages": [repair_message], "repairs_used": repairs_used + 1},
+            outcome=f"judgment failed; requesting repair {repairs_used + 1} of {max_repairs}",
         )
 
     return judge_node
@@ -604,14 +634,14 @@ def build_format_node(
             state (AgentGraphState): Current graph state (unused).
 
         Returns:
-            dict[str, Any] | None: None; the node mutates the submitted payload in
-            the context.
+            dict[str, Any]: State update echoing the formatted answer (or a skip
+            note for non-candidate payloads) so the trace shows the step's output.
         """
         del state
         runtime = get_runtime(AgentContext)
         payload = runtime.context.submitted_answer
         if not isinstance(payload, AnswerCandidate):
-            return None
+            return {"formatted_answer": f"skipped: payload is {type(payload).__name__}, not an AnswerCandidate"}
         try:
             formatted: AnswerCandidate = await format_answer(payload, session_id=runtime.context.session_id)
             payload.response = formatted.response
@@ -624,7 +654,7 @@ def build_format_node(
         _craft_kb_document_urls(payload.documents, zammad_base_url, knowledge_base_id)
         if ai_answer_disclaimer:
             payload.response = f"{ai_answer_disclaimer}\n\n{payload.response}"
-        return None
+        return {"formatted_answer": payload.response}
 
     return format_node
 
@@ -653,7 +683,8 @@ def build_response_guardrails_node(
             state (AgentGraphState): Current graph state (unused).
 
         Returns:
-            dict[str, Any] | None: None; the node only performs the response check.
+            dict[str, Any]: State update echoing the guardrail outcome, so the
+            trace shows the step's output.
 
         Raises:
             TriageError: If the guardrail evaluation fails; retryable.
@@ -663,7 +694,7 @@ def build_response_guardrails_node(
         runtime = get_runtime(AgentContext)
         payload = runtime.context.submitted_answer
         if not isinstance(payload, AnswerCandidate):
-            return None
+            return {"response_guardrails": f"skipped: payload is {type(payload).__name__}, not an AnswerCandidate"}
         try:
             result: bool = await guardrail_service.evaluate_response(
                 text=runtime.context.user_text or "",
@@ -676,7 +707,7 @@ def build_response_guardrails_node(
         if guardrail_service.settings.enabled and guardrail_service.settings.block_on_high_risk and not result:
             logger.warning("Generated response blocked by guardrails.")
             raise GuardrailBlockedError("Generated response failed safety checks", retryable=False)
-        return None
+        return {"response_guardrails": "passed"}
 
     return response_guardrails_node
 

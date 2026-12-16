@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app.action.service import ActionService
-from app.errors import GuardrailBlockedError, TicketAlreadyProcessedError
+from app.errors import TicketAlreadyProcessedError
 from app.metrics import KAFKA_TICKET_OUTCOMES_TOTAL
 from app.models.answer import AnswerCandidate, AnswerResult, NoAnswerPossible, StaticAnswer
 from app.models.triage import TriageResult
@@ -59,7 +59,7 @@ def _get_outcome_counter_value(*, category: str, action_type: str, outcome: str)
 def _build_action_service(settings: ZammadAISettings) -> tuple[ActionService, AsyncMock, AsyncMock]:
     service = ActionService.__new__(ActionService)
     service.settings = settings
-    service.answer_service = MagicMock()
+    service.langfuse_client = None
     service.guardrail_service = MagicMock()
     service.max_user_text_length = settings.max_user_text_length
     service.zammad_client = MagicMock()
@@ -90,7 +90,6 @@ async def test_execute_action_counts_posted_answer_metric(settings_factory: Call
     baseline = _get_outcome_counter_value(category="General", action_type="static_answer", outcome="answer")
     settings = settings_factory()
     service, post_answer_mock, _ = _build_action_service(settings)
-    setattr(service, "get_answer", AsyncMock(return_value=_answer_result(StaticAnswer(response="Antwort"))))
     triage = TriageResult(
         user_text="Frage",
         category=Category(name="General", auto_publish=True),
@@ -99,7 +98,9 @@ async def test_execute_action_counts_posted_answer_metric(settings_factory: Call
         confidence=1.0,
     )
 
-    await service.execute_action(ticket_id=1, triage=triage)
+    await service.execute_action(
+        ticket_id=1, triage=triage, answer_result=_answer_result(StaticAnswer(response="Antwort"))
+    )
 
     post_answer_mock.assert_awaited_once()
     feedback_note_mock = cast(AsyncMock, service._post_feedback_internal_note)
@@ -116,7 +117,6 @@ async def test_execute_action_counts_posted_shared_draft_metric(
     settings = settings_factory()
     settings.frontend.feedback.post_internal_note = False
     service, _, post_shared_draft_mock = _build_action_service(settings)
-    setattr(service, "get_answer", AsyncMock(return_value=_answer_result(StaticAnswer(response="Entwurf"))))
     triage = TriageResult(
         user_text="Frage",
         session_id="categorization-session",
@@ -126,7 +126,9 @@ async def test_execute_action_counts_posted_shared_draft_metric(
         confidence=1.0,
     )
 
-    await service.execute_action(ticket_id=1, triage=triage)
+    await service.execute_action(
+        ticket_id=1, triage=triage, answer_result=_answer_result(StaticAnswer(response="Entwurf"))
+    )
 
     post_shared_draft_mock.assert_awaited_once()
     assert (
@@ -144,11 +146,6 @@ async def test_execute_action_counts_no_answer_possible_as_manual_metric(
     service, post_answer_mock, post_shared_draft_mock = _build_action_service(settings)
     post_no_action_internal_note_mock = AsyncMock()
     setattr(service, "_post_no_action_internal_note", post_no_action_internal_note_mock)
-    setattr(
-        service,
-        "get_answer",
-        AsyncMock(return_value=_answer_result(NoAnswerPossible(reasoning="Keine Antwort moeglich. " * 5))),
-    )
     triage = TriageResult(
         user_text="Frage",
         category=Category(name="General", auto_publish=False),
@@ -157,7 +154,11 @@ async def test_execute_action_counts_no_answer_possible_as_manual_metric(
         confidence=1.0,
     )
 
-    await service.execute_action(ticket_id=1, triage=triage)
+    await service.execute_action(
+        ticket_id=1,
+        triage=triage,
+        answer_result=_answer_result(NoAnswerPossible(reasoning="Keine Antwort moeglich. " * 5)),
+    )
 
     post_answer_mock.assert_not_awaited()
     post_shared_draft_mock.assert_not_awaited()
@@ -173,7 +174,6 @@ async def test_execute_action_skips_duplicate_check_when_disabled(
     settings = settings_factory()
     settings.zammad.duplicate_detection_enabled = False
     service, _, _ = _build_action_service(settings)
-    setattr(service, "get_answer", AsyncMock(return_value=_answer_result(StaticAnswer(response="Antwort"))))
     triage = TriageResult(
         user_text="Frage",
         category=Category(name="General", auto_publish=True),
@@ -182,7 +182,9 @@ async def test_execute_action_skips_duplicate_check_when_disabled(
         confidence=1.0,
     )
 
-    await service.execute_action(ticket_id=1, triage=triage)
+    await service.execute_action(
+        ticket_id=1, triage=triage, answer_result=_answer_result(StaticAnswer(response="Antwort"))
+    )
 
     cast(AsyncMock, service.zammad_client.get_ticket).assert_not_awaited()
 
@@ -196,12 +198,7 @@ async def test_execute_action_posts_feedback_note_for_standard_shared_draft(
     settings.frontend.feedback.post_internal_note = True
     service, _, _ = _build_action_service(settings)
     feedback_note_mock = cast(AsyncMock, service._post_feedback_internal_note)
-    cast(Any, service.answer_service).langfuse_client = _FakeLangfuseClient(None)
-    setattr(
-        service,
-        "get_answer",
-        AsyncMock(return_value=_answer_result(StaticAnswer(response="Standardantwort"), trace_id="fresh-trace-id")),
-    )
+    service.langfuse_client = cast(Any, _FakeLangfuseClient(None))
     triage = TriageResult(
         user_text="Frage",
         category=Category(name="General", auto_publish=False),
@@ -210,7 +207,11 @@ async def test_execute_action_posts_feedback_note_for_standard_shared_draft(
         confidence=1.0,
     )
 
-    await service.execute_action(ticket_id=1, triage=triage)
+    await service.execute_action(
+        ticket_id=1,
+        triage=triage,
+        answer_result=_answer_result(StaticAnswer(response="Standardantwort"), trace_id="fresh-trace-id"),
+    )
 
     feedback_note_mock.assert_awaited_once_with(
         ticket_id=1,
@@ -231,22 +232,12 @@ async def test_execute_action_posts_feedback_note_for_ai_shared_draft_with_captu
     settings.frontend.feedback.post_internal_note = True
     service, _, _ = _build_action_service(settings)
     feedback_note_mock = cast(AsyncMock, service._post_feedback_internal_note)
-    answer_service = cast(Any, service.answer_service)
-    answer_service.langfuse_client = _FakeLangfuseClient("fresh-trace-id")
-    setattr(
-        service,
-        "get_answer",
-        AsyncMock(
-            return_value=_answer_result(
-                AnswerCandidate(
-                    subject="S" * 50,
-                    response="A" * 200,
-                    documents=[],
-                    auto_publish=False,
-                ),
-                trace_id="fresh-trace-id",
-            )
-        ),
+    service.langfuse_client = cast(Any, _FakeLangfuseClient("fresh-trace-id"))
+    response = AnswerCandidate(
+        subject="S" * 50,
+        response="A" * 200,
+        documents=[],
+        auto_publish=False,
     )
     triage = TriageResult(
         user_text="Frage",
@@ -256,17 +247,16 @@ async def test_execute_action_posts_feedback_note_for_ai_shared_draft_with_captu
         confidence=1.0,
     )
 
-    await service.execute_action(ticket_id=1, triage=triage)
+    await service.execute_action(
+        ticket_id=1,
+        triage=triage,
+        answer_result=_answer_result(response, trace_id="fresh-trace-id"),
+    )
 
     feedback_note_mock.assert_awaited_once_with(
         ticket_id=1,
         user_text="Frage",
-        response=AnswerCandidate(
-            subject="S" * 50,
-            response="A" * 200,
-            documents=[],
-            auto_publish=False,
-        ),
+        response=response,
         trace_id="fresh-trace-id",
         allow_in_ai_group=False,
         allow_no_answer_internal_note=False,
@@ -288,11 +278,6 @@ async def test_execute_action_posts_feedback_note_for_auto_published_answer(
         documents=[],
         auto_publish=True,
     )
-    setattr(
-        service,
-        "get_answer",
-        AsyncMock(return_value=_answer_result(response, trace_id="fresh-trace-id")),
-    )
     triage = TriageResult(
         user_text="Frage",
         category=Category(name="General", auto_publish=True),
@@ -301,7 +286,11 @@ async def test_execute_action_posts_feedback_note_for_auto_published_answer(
         confidence=1.0,
     )
 
-    await service.execute_action(ticket_id=1, triage=triage)
+    await service.execute_action(
+        ticket_id=1,
+        triage=triage,
+        answer_result=_answer_result(response, trace_id="fresh-trace-id"),
+    )
 
     post_answer_mock.assert_awaited_once()
     assert cast(Any, post_answer_mock).await_args.kwargs["internal"] is False
@@ -326,9 +315,8 @@ async def test_execute_action_posts_feedback_note_for_auto_published_static_answ
     settings.frontend.feedback.post_internal_note = True
     service, post_answer_mock, _ = _build_action_service(settings)
     feedback_note_mock = cast(AsyncMock, service._post_feedback_internal_note)
-    cast(Any, service.answer_service).langfuse_client = _FakeLangfuseClient("stale-trace-id")
+    service.langfuse_client = cast(Any, _FakeLangfuseClient("stale-trace-id"))
     response = StaticAnswer(response="Antwort")
-    setattr(service, "get_answer", AsyncMock(return_value=_answer_result(response)))
     triage = TriageResult(
         user_text="Frage",
         session_id="categorization-session",
@@ -338,7 +326,7 @@ async def test_execute_action_posts_feedback_note_for_auto_published_static_answ
         confidence=1.0,
     )
 
-    await service.execute_action(ticket_id=1, triage=triage)
+    await service.execute_action(ticket_id=1, triage=triage, answer_result=_answer_result(response))
 
     post_answer_mock.assert_awaited_once()
     feedback_note_mock.assert_awaited_once_with(
@@ -351,7 +339,7 @@ async def test_execute_action_posts_feedback_note_for_auto_published_static_answ
         allow_ai_public_note=True,
         published=True,
     )
-    assert cast(Any, service.answer_service).langfuse_client.langfuse_handler.last_trace_id == "fresh-trace-id"
+    assert service.langfuse_client.langfuse_handler.last_trace_id == "fresh-trace-id"
 
 
 @pytest.mark.asyncio
@@ -364,20 +352,11 @@ async def test_execute_action_swallows_feedback_note_failure_for_published_answe
     service, post_answer_mock, _ = _build_action_service(settings)
     feedback_note_mock = cast(AsyncMock, service._post_feedback_internal_note)
     feedback_note_mock.side_effect = RuntimeError("note failed")
-    setattr(
-        service,
-        "get_answer",
-        AsyncMock(
-            return_value=_answer_result(
-                AnswerCandidate(
-                    subject="S" * 50,
-                    response="A" * 200,
-                    documents=[],
-                    auto_publish=True,
-                ),
-                trace_id="fresh-trace-id",
-            )
-        ),
+    response = AnswerCandidate(
+        subject="S" * 50,
+        response="A" * 200,
+        documents=[],
+        auto_publish=True,
     )
     triage = TriageResult(
         user_text="Frage",
@@ -387,7 +366,11 @@ async def test_execute_action_swallows_feedback_note_failure_for_published_answe
         confidence=1.0,
     )
 
-    await service.execute_action(ticket_id=1, triage=triage)
+    await service.execute_action(
+        ticket_id=1,
+        triage=triage,
+        answer_result=_answer_result(response, trace_id="fresh-trace-id"),
+    )
 
     post_answer_mock.assert_awaited_once()
     feedback_note_mock.assert_awaited_once()
@@ -404,28 +387,14 @@ async def test_execute_action_posts_static_answer_feedback_note_with_fresh_trace
     settings.frontend.base_url = "https://example.com"
     service, post_answer_mock, _ = _build_action_service(settings)
     delattr(service, "_post_feedback_internal_note")
-    cast(Any, service.answer_service).langfuse_client = _FakeLangfuseClient(last_trace_id)
-    service.guardrail_service.evaluate = AsyncMock(return_value=True)
-    service.guardrail_service.settings = MagicMock(enabled=False, block_on_high_risk=False)
-    assert settings.triage is not None
-    settings.triage.actions = [
-        Action(name="Standard", description="Standard", type=ActionTypes.StaticAnswer, answer="Standardantwort")
-    ]
+    service.langfuse_client = cast(Any, _FakeLangfuseClient(last_trace_id))
 
-    answer_result = await service.get_answer(
-        ticket_id=1,
-        category_name="General",
-        action_name="Standard",
-        user_text="Frage",
-        session_id="categorization-session",
-    )
-    response = answer_result.response
-    langfuse_client = cast(Any, service.answer_service).langfuse_client
+    response = StaticAnswer(response="Antwort")
+    langfuse_client = service.langfuse_client
     assert langfuse_client.langfuse_handler.last_trace_id == last_trace_id
-    assert isinstance(response, StaticAnswer) or isinstance(response, NoAnswerPossible)
     trace_id = service._create_feedback_trace(
         user_text="Frage",
-        response=cast(StaticAnswer, response),
+        response=response,
         session_id="categorization-session",
     )
     assert trace_id == "fresh-trace-id"
@@ -450,7 +419,7 @@ async def test_post_feedback_internal_note_allows_ticket_already_in_ai_group(
     settings.zammad.ai_ticket_group_name = "AI-Group"
     service, post_answer_mock, _ = _build_action_service(settings)
     delattr(service, "_post_feedback_internal_note")
-    cast(Any, service.answer_service).langfuse_client = _FakeLangfuseClient("fresh-trace-id")
+    service.langfuse_client = cast(Any, _FakeLangfuseClient("fresh-trace-id"))
     service.zammad_client.get_ticket = AsyncMock(
         return_value=ZammadTicket(
             id=1,
@@ -486,7 +455,7 @@ async def test_execute_action_retry_skips_duplicate_no_answer_note_and_posts_fee
     settings.zammad.ai_ticket_group_name = "AI-Group"
     service, post_answer_mock, _ = _build_action_service(settings)
     feedback_note_mock = cast(AsyncMock, service._post_feedback_internal_note)
-    cast(Any, service.answer_service).langfuse_client = _FakeLangfuseClient(None)
+    service.langfuse_client = cast(Any, _FakeLangfuseClient(None))
     service.zammad_client.get_ticket = AsyncMock(
         return_value=ZammadTicket(
             id=1,
@@ -505,7 +474,6 @@ async def test_execute_action_retry_skips_duplicate_no_answer_note_and_posts_fee
         )
     )
     response = NoAnswerPossible(reasoning="Keine Antwort moeglich. " * 5)
-    setattr(service, "get_answer", AsyncMock(return_value=response))
     triage = TriageResult(
         user_text="Frage",
         category=Category(name="General", auto_publish=False),
@@ -517,6 +485,7 @@ async def test_execute_action_retry_skips_duplicate_no_answer_note_and_posts_fee
     await service.execute_action(
         ticket_id=1,
         triage=triage,
+        answer_result=_answer_result(response),
         allow_in_ai_group=True,
         allow_no_answer_internal_note=True,
     )
@@ -533,63 +502,6 @@ async def test_execute_action_retry_skips_duplicate_no_answer_note_and_posts_fee
 
 
 @pytest.mark.asyncio
-async def test_execute_action_swallows_guardrail_block_when_note_post_fails(
-    settings_factory: Callable[..., ZammadAISettings],
-) -> None:
-    """Guardrail blocks should not abort even when the internal note fails."""
-    settings = settings_factory()
-    settings.frontend.feedback.post_internal_note = True
-    settings.frontend.base_url = "https://example.com"
-    assert settings.triage is not None
-    settings.triage.no_action_internal_note = "Grund: {reason}"
-    service, post_answer_mock, _ = _build_action_service(settings)
-    post_answer_mock.side_effect = RuntimeError("note failed")
-    feedback_note_mock = cast(AsyncMock, service._post_feedback_internal_note)
-    cast(Any, service.answer_service).langfuse_client = _FakeLangfuseClient(None)
-    blocked_error = GuardrailBlockedError("Input failed safety checks")
-    setattr(service, "get_answer", AsyncMock(side_effect=blocked_error))
-    triage = TriageResult(
-        user_text="Frage",
-        session_id="categorization-session",
-        category=Category(name="General", auto_publish=False),
-        action=Action(name="AI", description="AI", type=ActionTypes.AIAnswer),
-        reasoning="reason",
-        confidence=1.0,
-    )
-
-    await service.execute_action(ticket_id=1, triage=triage)
-
-    post_answer_mock.assert_awaited_once()
-    feedback_note_mock.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_get_answer_does_not_count_manual_metric_for_no_action(
-    settings_factory: Callable[..., ZammadAISettings],
-) -> None:
-    """Direct answer generation should not increment the Kafka manual counter."""
-    baseline = _get_outcome_counter_value(category="General", action_type="no_action", outcome="manual")
-    settings = settings_factory()
-    service, _, _ = _build_action_service(settings)
-    guardrail_service = cast(Any, service.guardrail_service)
-    guardrail_service.evaluate = AsyncMock(return_value=None)
-    guardrail_service.settings = MagicMock(enabled=False, block_on_high_risk=False)
-
-    result = await service.get_answer(
-        ticket_id=1,
-        category_name="General",
-        action_name="No Action",
-        user_text="Frage",
-        session_id=None,
-    )
-
-    assert isinstance(result, AnswerResult)
-    assert isinstance(result.response, NoAnswerPossible)
-    assert result.trace_id is None
-    assert _get_outcome_counter_value(category="General", action_type="no_action", outcome="manual") == baseline
-
-
-@pytest.mark.asyncio
 async def test_execute_action_counts_manual_metric_for_no_action(
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
@@ -599,15 +511,6 @@ async def test_execute_action_counts_manual_metric_for_no_action(
     assert settings.triage is not None
     settings.triage.no_action_internal_note = None
     service, _, _ = _build_action_service(settings)
-    setattr(
-        service,
-        "get_answer",
-        AsyncMock(
-            return_value=NoAnswerPossible(
-                reasoning="manual outcome generated by Kafka NoAction execution for a ticket that requires no automated response"
-            )
-        ),
-    )
     triage = TriageResult(
         user_text="Frage",
         category=Category(name="General", auto_publish=False),
@@ -616,7 +519,15 @@ async def test_execute_action_counts_manual_metric_for_no_action(
         confidence=1.0,
     )
 
-    await service.execute_action(ticket_id=1, triage=triage)
+    await service.execute_action(
+        ticket_id=1,
+        triage=triage,
+        answer_result=_answer_result(
+            NoAnswerPossible(
+                reasoning="manual outcome generated by Kafka NoAction execution for a ticket that requires no automated response"
+            )
+        ),
+    )
 
     assert _get_outcome_counter_value(category="General", action_type="no_action", outcome="manual") == baseline + 1
 
@@ -630,7 +541,6 @@ async def test_execute_action_rechecks_ticket_before_posting_answer(
     settings.zammad.ai_ticket_group_id = 99
     settings.zammad.ai_ticket_group_name = "AI-Group"
     service, post_answer_mock, _ = _build_action_service(settings)
-    setattr(service, "get_answer", AsyncMock(return_value=StaticAnswer(response="Antwort")))
     initial_ticket = ZammadTicket(
         id=1,
         group_id=31,
@@ -661,7 +571,9 @@ async def test_execute_action_rechecks_ticket_before_posting_answer(
     )
 
     with pytest.raises(TicketAlreadyProcessedError):
-        await service.execute_action(ticket_id=1, triage=triage)
+        await service.execute_action(
+            ticket_id=1, triage=triage, answer_result=_answer_result(StaticAnswer(response="Antwort"))
+        )
 
     post_answer_mock.assert_not_awaited()
 
@@ -678,12 +590,10 @@ async def test_execute_action_posts_no_action_note_for_no_answer_possible(
     settings.triage.no_action_internal_note = "Kategorie: {category}; Aktion: {action}; Grund: {reason}"
     service, post_answer_mock, _ = _build_action_service(settings)
     feedback_note_mock = cast(AsyncMock, service._post_feedback_internal_note)
-    answer_service = cast(Any, service.answer_service)
-    answer_service.langfuse_client = _FakeLangfuseClient(None)
+    service.langfuse_client = cast(Any, _FakeLangfuseClient(None))
     response = NoAnswerPossible(
         reasoning="Es liegen nicht genug Informationen für eine belastbare Antwort vor, daher kann kein verlässlicher Text erstellt werden."
     )
-    setattr(service, "get_answer", AsyncMock(return_value=response))
     triage = TriageResult(
         user_text="Frage",
         session_id="categorization-session",
@@ -693,7 +603,7 @@ async def test_execute_action_posts_no_action_note_for_no_answer_possible(
         confidence=1.0,
     )
 
-    await service.execute_action(ticket_id=1, triage=triage)
+    await service.execute_action(ticket_id=1, triage=triage, answer_result=_answer_result(response))
 
     post_answer_mock.assert_awaited_once()
     assert cast(Any, post_answer_mock).await_args.kwargs["internal"] is True
@@ -706,69 +616,4 @@ async def test_execute_action_posts_no_action_note_for_no_answer_possible(
         allow_in_ai_group=False,
         allow_no_answer_internal_note=False,
     )
-    assert answer_service.langfuse_client.langfuse_handler.last_trace_id == "fresh-trace-id"
-
-
-@pytest.mark.asyncio
-async def test_execute_action_posts_no_action_note_for_guardrail_block(
-    settings_factory: Callable[..., ZammadAISettings],
-) -> None:
-    """Guardrail blocks should document the skipped answer internally."""
-    settings = settings_factory()
-    settings.frontend.feedback.post_internal_note = True
-    settings.frontend.base_url = "https://example.com"
-    assert settings.triage is not None
-    settings.triage.no_action_internal_note = "Kategorie: {category}; Aktion: {action}; Grund: {reason}"
-    service, post_answer_mock, _ = _build_action_service(settings)
-    feedback_note_mock = cast(AsyncMock, service._post_feedback_internal_note)
-    cast(Any, service.answer_service).langfuse_client = _FakeLangfuseClient(None)
-    setattr(service, "get_answer", AsyncMock(side_effect=GuardrailBlockedError("Input failed safety checks")))
-    triage = TriageResult(
-        user_text="Frage",
-        category=Category(name="General", auto_publish=False),
-        action=Action(name="AI", description="AI", type=ActionTypes.AIAnswer),
-        reasoning="reason",
-        confidence=1.0,
-    )
-
-    await service.execute_action(ticket_id=1, triage=triage)
-
-    post_answer_mock.assert_awaited_once()
-    assert cast(Any, post_answer_mock).await_args.kwargs["internal"] is True
-    assert "Input failed safety checks" in cast(Any, post_answer_mock).await_args.kwargs["text"]
-    blocked_reasoning = (
-        "Guardrails blocked the input, so no automated answer could be generated. "
-        "The request is therefore treated as no-answer."
-    )
-    feedback_note_mock.assert_awaited_once_with(
-        ticket_id=1,
-        user_text="Frage",
-        response=NoAnswerPossible(reasoning=blocked_reasoning),
-        trace_id="fresh-trace-id",
-        allow_in_ai_group=False,
-        allow_no_answer_internal_note=False,
-    )
-
-
-@pytest.mark.asyncio
-async def test_execute_action_counts_guardrail_block_as_manual_metric(
-    settings_factory: Callable[..., ZammadAISettings],
-) -> None:
-    """Guardrail-blocked answers should increment the Kafka manual counter."""
-    baseline = _get_outcome_counter_value(category="General", action_type="ai_answer", outcome="manual")
-    settings = settings_factory()
-    assert settings.triage is not None
-    settings.triage.no_action_internal_note = None
-    service, _, _ = _build_action_service(settings)
-    setattr(service, "get_answer", AsyncMock(side_effect=GuardrailBlockedError("Input failed safety checks")))
-    triage = TriageResult(
-        user_text="Frage",
-        category=Category(name="General", auto_publish=False),
-        action=Action(name="AI", description="AI", type=ActionTypes.AIAnswer),
-        reasoning="reason",
-        confidence=1.0,
-    )
-
-    await service.execute_action(ticket_id=1, triage=triage)
-
-    assert _get_outcome_counter_value(category="General", action_type="ai_answer", outcome="manual") == baseline + 1
+    assert service.langfuse_client.langfuse_handler.last_trace_id == "fresh-trace-id"

@@ -135,6 +135,7 @@ def run_indexing(
                 )
             except Exception:
                 logger.error("Failed to delete points for deleted answer IDs: %s", deleted_answer_ids, exc_info=True)
+                raise RuntimeError("Failed to delete documents from Qdrant.") from None
 
         logger.info("Indexing process completed", extra={"stage": "finished"})
 

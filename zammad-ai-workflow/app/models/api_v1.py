@@ -43,6 +43,27 @@ class AnswerOutput(BaseModel):
     )
 
 
+class TicketInput(BaseModel):
+    """Payload for a full ticket processing request (triage and answer in one run)."""
+
+    text: str
+    session_id: str | None = None
+    usecase: str | None = None
+
+
+class TicketOutput(BaseModel):
+    """Response payload for a full ticket processing request."""
+
+    triage: TriageResult
+    response: str = Field(description="The final answer to the user's question.")
+    documents: list[DocumentDict] = Field(description="List of documents supporting the answer.")
+    auto_publish: bool = Field(
+        description="Indicates whether the generated answer should be automatically published based on the judge's opinion.",
+        default=False,
+    )
+    session_id: str = Field(description="Langfuse session id used for the run.")
+
+
 class HealthCheckResponse(BaseModel):
     """Health check response returned by the backend."""
 

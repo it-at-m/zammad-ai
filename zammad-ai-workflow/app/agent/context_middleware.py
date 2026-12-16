@@ -1,4 +1,4 @@
-"""LangGraph middleware for injecting knowledge-base context and trimming model context."""
+"""Context middleware for the agentic loop: knowledge-base injection and context trimming."""
 
 from __future__ import annotations
 
@@ -10,20 +10,15 @@ from langchain.agents.middleware import before_agent, before_model
 from langchain.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages.utils import count_tokens_approximately
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnableConfig
-from langfuse import observe, propagate_attributes
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from pydantic import BaseModel, Field, ValidationError
 from qdrant_client.models import Filter, IsEmptyCondition, PayloadField
 
-from app.models.answer import AnswerCandidate
+from app.answer.multiquery_helper import build_queries, search_documents_across_queries
 from app.settings import MultiQuerySettings
 from app.utils.logging import getLogger
 
-from .multiquery_helper import _build_queries, _search_documents_across_queries
-
-logger: Logger = getLogger("zammad-ai.answer.middleware")
+logger: Logger = getLogger("zammad-ai.agent.context_middleware")
 
 KB_CONTEXT_HEADER = "Knowledge-base context"
 KB_CONTEXT_EMPTY = "No relevant knowledge-base documents were found for this request."
@@ -92,8 +87,8 @@ async def build_kb_context(runtime: Any, query_model: BaseChatModel, messages: S
 
     Generates a search query from the conversation, retrieves matching documents
     from the runtime's Qdrant knowledge-base client, and renders them as a
-    formatted context block. Exported for the agentic pipeline, which seeds the
-    knowledge-base context once at graph entry so the knowledge-base middleware
+    formatted context block. Exported for the graph's `kb_seed` node, which seeds
+    the knowledge-base context once at entry so the knowledge-base middleware
     skips its own query generation.
 
     Parameters:
@@ -127,12 +122,12 @@ async def build_kb_context(runtime: Any, query_model: BaseChatModel, messages: S
         and multi_query_settings.enabled
         and vectorstore is not None
     ):
-        queries = await _build_queries(query, multi_query_retriever, multi_query_settings)
+        queries = await build_queries(query, multi_query_retriever, multi_query_settings)
         if len(queries) > 1:
             qdrant_settings = getattr(qdrant_client, "qdrant_settings", None)
             retrieval_num_documents = getattr(qdrant_settings, "retrieval_num_documents", 5)
             search_filter = Filter(must=[IsEmptyCondition(is_empty=PayloadField(key="metadata.law_id"))])
-            documents_with_scores = await _search_documents_across_queries(
+            documents_with_scores = await search_documents_across_queries(
                 vectorstore=vectorstore,
                 retrieval_num_documents=retrieval_num_documents,
                 queries=queries,
@@ -477,47 +472,3 @@ def build_context_trimming_middleware(
         return {"messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), *result]}
 
     return context_trimming_middleware
-
-
-@observe(as_type="span")
-async def _format_answer(
-    chat_model: BaseChatModel,
-    structured_response: AnswerCandidate,
-    langfuse_client: Any | None,
-    format_prompt: str,
-    format_langfuse_prompt: Any,
-    session_id: str | None = None,
-) -> AnswerCandidate:
-    """Format the answer of the agent.
-
-    Parameters:
-        chat_model (BaseChatModel): Model that renders the final answer text.
-        structured_response (AnswerCandidate): Draft answer whose response and subject are reformatted.
-        langfuse_client (Any | None): Langfuse client used to build the run config; None to use a
-            default config.
-        format_prompt (str): System prompt text of the formatting chain.
-        format_langfuse_prompt (Any): Langfuse prompt object attached to the prompt template;
-            None to skip.
-        session_id (str | None): Session id propagated to Langfuse. Defaults to None.
-    """
-    prompt_template = ChatPromptTemplate(
-        messages=[
-            ("system", format_prompt),
-            ("human", "{answer_payload}"),
-        ]
-    )
-    if format_langfuse_prompt is not None:
-        prompt_template.metadata = {"langfuse_prompt": format_langfuse_prompt}
-
-    config: RunnableConfig = (
-        langfuse_client.build_config(session_id=session_id) if langfuse_client is not None else RunnableConfig()
-    )
-    structured_model = chat_model.with_structured_output(AnswerCandidate)
-    chain = prompt_template | structured_model
-    with propagate_attributes(session_id=session_id):
-        result = await chain.ainvoke(
-            {"answer_payload": structured_response.model_dump_json(indent=2)},
-            config=config,
-        )
-
-    return result if isinstance(result, AnswerCandidate) else AnswerCandidate.model_validate(result)

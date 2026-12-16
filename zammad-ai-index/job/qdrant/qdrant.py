@@ -50,7 +50,8 @@ class QdrantKBClient:
         self.logger: Logger = getLogger("zammad-ai-index.qdrant")
 
         collection_name: str | None = settings.qdrant.collection_name
-        assert collection_name is not None, "Target collection name must be resolved before constructing the client"
+        if collection_name is None:
+            raise ValueError("Target collection name must be resolved before constructing the client")
         self.collection_name: str = collection_name
         self.settings: ZammadAIIndexSettings = settings
         self.qdrant_settings: QdrantSettings = settings.qdrant

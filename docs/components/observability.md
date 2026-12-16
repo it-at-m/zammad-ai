@@ -48,4 +48,12 @@ These feedback traces reuse the session ID from the related triage run so catego
 
 Retried Kafka events stay in the same session as the first failed attempt: when an event fails and is republished to the retry topic, the workflow carries its Langfuse session ID in the `session_id` Kafka header. The retry consumer reads that header and passes the session ID back into triage, so the first failure and all retry attempts are grouped under one session in the Langfuse UI. If the header is missing (for example on events published by older versions), a new session ID is generated as before.
 
+### Agentic Pipeline Trace Shape
+
+The agentic pipeline (agent loop graph) produces one trace per run. The graph invocation carries the Langfuse callback handler, so every node, tool call, and model generation nests under that trace in execution order.
+
+Sub-calls that run inside the graph — the `categorize_ticket` routing sub-call, the condition extractions, the judge, and the format chain — reuse the parent run's callbacks: `LangfuseClient.build_config` omits its own callbacks whenever the call happens inside an already traced LangChain run, so these chains appear as child spans of the invoking node or tool instead of as separate traces. Outside a traced run (for example the standalone triage API) the same calls start their own trace as before, named via the `run_name` config (`categorize_ticket`, `extract_days_since_request`, `extract_processing_id`, `judge_answer`, `format_answer`).
+
+The fixed graph nodes transport their results through the run's `AgentContext`, which a trace cannot see. Each node therefore also mirrors a human-readable outcome into the graph state (`input_guardrails`, `kb_seed`, `judge_outcome`, `formatted_answer`, `response_guardrails`), so every step in the Langfuse trace tree shows its output instead of `undefined`.
+
 Feedback scores are written under the score name configured for the trace's usecase (`frontend.feedback.score_name`, overridable per usecase). The feedback frontend resolves the usecase from the trace's usecase tag and falls back to the root score name for untagged traces.

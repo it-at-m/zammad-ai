@@ -12,7 +12,7 @@ from langchain.agents import create_agent
 from langchain.agents.structured_output import ToolStrategy
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableConfig, RunnableLambda
-from langfuse import observe, propagate_attributes
+from langfuse import propagate_attributes
 from langfuse.model import PromptClient
 
 from app.errors import classify_provider_error
@@ -46,6 +46,7 @@ class GenAIHandler:
         genai_settings: GenAIProviderSettings,
         prompts: dict[str, str],
         categories_langfuse_prompt: PromptClient | None = None,
+        langfuse_client: LangfuseClient | None = None,
         tags: list[str] | None = None,
     ) -> None:
         """Initialize model configuration and durable operation chains.
@@ -56,6 +57,9 @@ class GenAIHandler:
             prompts: Mapping of prompt keys to prompt template strings.
             categories_langfuse_prompt: Optional Langfuse prompt reference used to
                 link the categorization generation to a prompt version in Langfuse.
+            langfuse_client: Optional shared Langfuse client used for tracing. When
+                None, no callbacks are attached to the chains and invocations are
+                not traced.
             tags: Optional tags applied to every Langfuse trace created by this
                 handler, for example the usecase name to make traces filterable
                 by usecase in Langfuse.
@@ -64,9 +68,8 @@ class GenAIHandler:
             ValueError: If prompts are missing/empty or the configured SDK is
                 not supported.
         """
-        # TODO: Refactor langfuse client as optional argument, if not passed there is no tracing and no handler is passed to the chains
-        self.langfuse_client = LangfuseClient(tags=tags)
-        self.tags: list[str] = self.langfuse_client.tags
+        self.langfuse_client: LangfuseClient | None = langfuse_client
+        self.tags: list[str] = [tag for tag in (tags or []) if tag]
         self.categories_langfuse_prompt = categories_langfuse_prompt
 
         # Validate that prompts are properly configured
@@ -116,7 +119,6 @@ class GenAIHandler:
 
         logger.info("GenAI handler initialized", extra={"stage": "startup"})
 
-    @observe(as_type="span")
     async def categorize_ticket(
         self,
         *,
@@ -146,7 +148,7 @@ class GenAIHandler:
         Returns:
             Structured categorization result from the model.
         """
-        session_id, config = self._build_runnable_config(session_id=session_id)
+        session_id, config = self._build_runnable_config(session_id=session_id, run_name="categorize_ticket")
         chain = (
             self._categorization_chain
             if system_prompt is None
@@ -200,7 +202,6 @@ class GenAIHandler:
             self._categorization_chain_overrides[key] = chain
         return chain
 
-    @observe(as_type="span")
     async def extract_days_since_request(
         self, *, message: str, today: str, session_id: str | None = None
     ) -> DaysSinceRequestResponse:
@@ -214,7 +215,7 @@ class GenAIHandler:
         Returns:
             Structured response containing extracted day offset information.
         """
-        session_id, config = self._build_runnable_config(session_id=session_id)
+        session_id, config = self._build_runnable_config(session_id=session_id, run_name="extract_days_since_request")
 
         try:
             logger.debug("Days-since-request invocation started", extra={"stage": "extract_days_since_request"})
@@ -235,7 +236,6 @@ class GenAIHandler:
             classified = classify_provider_error(e)
             raise classified from e
 
-    @observe(as_type="span")
     async def extract_processing_id(self, *, message: str, session_id: str | None = None) -> ProcessingIdResponse:
         """Extract a processing identifier from a ticket message.
 
@@ -246,7 +246,7 @@ class GenAIHandler:
         Returns:
             Structured response containing the extracted processing id.
         """
-        session_id, config = self._build_runnable_config(session_id=session_id)
+        session_id, config = self._build_runnable_config(session_id=session_id, run_name="extract_processing_id")
 
         try:
             logger.debug("Processing-id invocation started", extra={"stage": "extract_processing_id"})
@@ -327,18 +327,26 @@ class GenAIHandler:
         )
         return extract_structured_response(agent_result, expected_type)
 
-    def _build_runnable_config(self, session_id: str | None) -> tuple[str, RunnableConfig]:
+    def _build_runnable_config(self, session_id: str | None, run_name: str | None = None) -> tuple[str, RunnableConfig]:
         """Resolve session id and build runnable tracing configuration.
 
         Args:
             session_id: Optional external session identifier.
+            run_name: Optional LangChain run name used as the trace tree name of
+                the invoked chain (for example `categorize_ticket`).
 
         Returns:
             Tuple of resolved session id and LangChain runnable configuration.
+            Without an injected Langfuse client the config carries no callbacks,
+            so the invocation is not traced.
         """
         resolved_session_id: str | None = session_id.strip() if session_id is not None else None
         if not resolved_session_id:
             resolved_session_id = generate_session_id()
 
-        config: RunnableConfig = self.langfuse_client.build_config(session_id=resolved_session_id)
-        return resolved_session_id, config
+        if self.langfuse_client is None:
+            return resolved_session_id, RunnableConfig()
+        return (
+            resolved_session_id,
+            self.langfuse_client.build_config(session_id=resolved_session_id, run_name=run_name),
+        )

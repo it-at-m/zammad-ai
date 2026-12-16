@@ -5,12 +5,10 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from app.agent.service import AgentService
 from app.errors import AppError
 from app.models.api_v1 import TriageInput, TriageOutput
-from app.models.triage import CategorizationResult, TriageResult
 from app.settings import ZammadAISettings, get_settings
-from app.settings.triage import Action, Category
-from app.triage.triage import TriageService
 from app.utils.logging import getLogger
 
 from .errors import app_error_to_http, unexpected_error_to_http
@@ -23,17 +21,17 @@ settings: ZammadAISettings = get_settings()
 header_scheme = HTTPBearer(auto_error=False)
 
 
-def triage_dependency(request: Request) -> TriageService:
-    """Retrieve the default TriageService instance from the usecase registry.
+def triage_dependency(request: Request) -> AgentService:
+    """Retrieve the default AgentService instance from the usecase registry.
 
     Parameters:
         request (Request): Incoming FastAPI request whose app.state contains the usecase registry.
 
     Returns:
-        TriageService: The TriageService of the first configured usecase runtime.
+        AgentService: The AgentService of the first configured usecase runtime.
     """
     registry = request.app.state.usecase_registry
-    return next(iter(registry.runtimes.values())).triage_service
+    return next(iter(registry.runtimes.values())).agent_service
 
 
 triage_router = APIRouter(
@@ -46,7 +44,7 @@ triage_router = APIRouter(
 async def triage(
     input: TriageInput,
     request: Request,
-    service: TriageService = Depends(triage_dependency),
+    service: AgentService = Depends(triage_dependency),
     credentials: HTTPAuthorizationCredentials | None = Depends(header_scheme),
 ) -> TriageOutput:
     """Handle a triage request by classifying the input text, selecting an action, and returning a structured triage result.
@@ -65,7 +63,7 @@ async def triage(
     if input.usecase:
         try:
             runtime = registry.get(input.usecase)
-            service = runtime.triage_service
+            service = runtime.agent_service
         except KeyError as e:
             raise HTTPException(status_code=422, detail="Unknown usecase") from e
     elif len(registry.runtimes) > 1:
@@ -81,24 +79,12 @@ async def triage(
         # Preparse input text via the selected runtime's preparser when available
         text = get_preparsed_text(request, text, preparser_service=runtime.preparser_service)
 
-        # Get categorization result
-        categorization: CategorizationResult = await service.predict_category(text, session_id=input.session_id)
-
-        # Determine action based on category
-        action_name: str = await service.get_action_name(categorization, message=text, session_id=input.session_id)
-        action: Action = service._name_to_action(action_name)
-        final_category: Category = categorization.category if categorization.category else service.no_category
+        # Run the agentic loop in triage mode; it resolves category, action, reasoning,
+        # and confidence in one pass (replacing predict_category + get_action_name).
+        result = await service.run_triage(text, session_id=input.session_id)
 
         return TriageOutput(
-            triage=TriageResult(
-                user_text=text,
-                session_id=input.session_id,
-                category=final_category,
-                action=action,
-                reasoning=categorization.reasoning,
-                confidence=categorization.confidence,
-                extracted_values=categorization.extracted_values,
-            ),
+            triage=result,
             session_id=input.session_id,
         )
     except AppError as e:

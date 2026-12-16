@@ -68,14 +68,19 @@ genai:
   triage_model: null # Optional override for triage model (fallback: chat_model)
   answer_model: null # Optional override for answer model (fallback: chat_model)
   judge_model: "gpt-4.1-mini" # Model for triage judgment (can be same as chat_model)
+  format_model: null # Optional override for answer formatting model (fallback: answer_model, then chat_model)
   embedding_model: "text-embedding-3-large" # Model for embeddings
   # Ensure you set all role-specific values explicitly when upgrading existing configs.
-  triage_reasoning_effort: null # Options: "minimal", "low", "medium", "high", or null
-  answer_reasoning_effort: null # Options: "minimal", "low", "medium", "high", or null
-  judge_reasoning_effort: null # Options: "minimal", "low", "medium", "high", or null
+  # GLM models on Privatemode only accept "none", "low", "high", "max" (default "max");
+  # any other value ("minimal", "medium") is silently mapped to "max" there.
+  triage_reasoning_effort: null # Options: "none", "minimal", "low", "medium", "high", "max", or null
+  answer_reasoning_effort: null # Options: "none", "minimal", "low", "medium", "high", "max", or null
+  judge_reasoning_effort: null # Options: "none", "minimal", "low", "medium", "high", "max", or null
+  format_reasoning_effort: null # Options: "none", "minimal", "low", "medium", "high", "max", or null (null inherits the answer effort)
   triage_temperature: 0.0 # Temperature for chat completions (0.0 = deterministic)
   answer_temperature: 0.0 # Temperature for chat completions (0.0 = deterministic)
   judge_temperature: 0.0 # Temperature for chat completions (0.0 = deterministic)
+  format_temperature: 0.0 # Temperature for the answer formatting model (0.0 = deterministic)
   use_responses_api: false # Set to true to use OpenAI Responses API
   http_socket_options: [] # Optional: list of socket options for HTTP requests
 
@@ -91,14 +96,17 @@ genai:
 #  triage_thinking: null # For example, {"type": "enabled", "budget_tokens": 1000}
 #  answer_thinking: null # For example, {"type": "enabled", "budget_tokens": 2000}
 #  judge_thinking: null # For example, {"type": "enabled", "budget_tokens": 1000}
+#  format_thinking: null # For example, {"type": "enabled", "budget_tokens": 1000} (null inherits the answer thinking)
 #
 #  triage_effort: null # Options: "max", "xhigh", "high", "medium" or "low"
 #  answer_effort: null # Options: "max", "xhigh", "high", "medium" or "low"
 #  judge_effort: null # Options: "max", "xhigh", "high", "medium" or "low"
+#  format_effort: null # Options: "max", "xhigh", "high", "medium" or "low" (null inherits the answer effort)
 #
 #  triage_temperature: 0.0 # Temperature for chat completions (0.0 = deterministic)
 #  answer_temperature: 0.0 # Temperature for chat completions (0.0 = deterministic)
 #  judge_temperature: 0.0 # Temperature for chat completions (0.0 = deterministic)
+#  format_temperature: 0.0 # Temperature for the answer formatting model (0.0 = deterministic)
 
 # Note: OpenAI SDK requires environment variables (set in .env):
 #   OPENAI_API_KEY (required)
@@ -235,7 +243,7 @@ kafka:
   #   pkcs12_base64: "<base64-encoded PKCS#12 payload>"
   #   pkcs12_pw: "<PKCS#12 password (cleartext)>"
 
-  security: null
+  # Omit security to use the default "none" security mode.
 
 # ============================================================================
 # Polling Configuration (alternative ticket intake to Kafka)
@@ -372,8 +380,7 @@ triage:
     # every category under `triage.categories` requires a matching `category_blocks`
     # entry keyed by the exact category name; blocks without a matching category are
     # ignored with a warning. Each block supports the same string/file/langfuse sources
-    # as prompt_map. The legacy `prompt_map` above stays in place until the legacy
-    # triage chain is retired.
+    # as prompt_map.
     # Note: the knowledge prompts are Langfuse-managed and are not committed to this
     # repository; file paths only resolve when the files are provided locally.
     # prompt_blocks:
@@ -384,24 +391,15 @@ triage:
     #     type: "file"
     #     prompt: "prompts/triage/examples.prompt.md"
     #   category_blocks:
-    #     "Rückerstattung":
+    #     "General Questions":
     #       type: "file"
-    #       prompt: "prompts/triage/categories/Rückerstattung.prompt.md"
-    #     "Fragen":
+    #       prompt: "prompts/triage/categories/General Questions.prompt.md"
+    #     "Status Inquiries":
     #       type: "file"
-    #       prompt: "prompts/triage/categories/Fragen.prompt.md"
-    #     "Anfragen Bearbeitungsstand":
+    #       prompt: "prompts/triage/categories/Status Inquiries.prompt.md"
+    #     "Cannot Categorize":
     #       type: "file"
-    #       prompt: "prompts/triage/categories/Anfragen Bearbeitungsstand.prompt.md"
-    #     "Terminanfragen":
-    #       type: "file"
-    #       prompt: "prompts/triage/categories/Terminanfragen.prompt.md"
-    #     "Änderung Antrag":
-    #       type: "file"
-    #       prompt: "prompts/triage/categories/Änderung Antrag.prompt.md"
-    #     "Zuordnung nicht möglich":
-    #       type: "file"
-    #       prompt: "prompts/triage/categories/Zuordnung nicht möglich.prompt.md"
+    #       prompt: "prompts/triage/categories/Cannot Categorize.prompt.md"
 
 # ============================================================================
 # Optional Settings

@@ -1,6 +1,6 @@
 """Tests for the GenAI handler categorization chain selection."""
 
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -100,3 +100,24 @@ async def test_categorize_ticket_uses_assembled_system_prompt(monkeypatch: pytes
     assert used[0] is not handler._categorization_chain
     assert used[1] is used[0]
     assert used[2] is handler._categorization_chain
+
+
+def test_build_runnable_config_depends_on_injected_langfuse_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without an injected client the config is untraced; with one it carries the client's callbacks."""
+    handler, _ = build_handler(monkeypatch)
+
+    session_id, untraced_config = handler._build_runnable_config(session_id="s", run_name="categorize_ticket")
+    assert session_id == "s"
+    assert "callbacks" not in untraced_config
+
+    class _FakeClient:
+        """Minimal Langfuse client stub matching build_config."""
+
+        tags: list[str] = ["usecase"]
+
+        def build_config(self, *, session_id: str, run_name: str | None = None) -> dict[str, Any]:
+            return {"callbacks": ["cb"], "run_name": run_name}
+
+    handler.langfuse_client = cast(Any, _FakeClient())
+    _, traced_config = handler._build_runnable_config(session_id="s", run_name="categorize_ticket")
+    assert traced_config["callbacks"] == ["cb"]
