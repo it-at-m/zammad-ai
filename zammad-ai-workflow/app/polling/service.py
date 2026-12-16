@@ -198,12 +198,11 @@ class PollingService:
             ticket = await self._with_resolved_group_name(ticket, zammad_client)
             resolved_usecase = self.resolver.resolve_ticket(ticket)
             if resolved_usecase is None or resolved_usecase.name != self.settings.usecase.name:
-                self._processed[ticket_id] = monotonic()
                 record_polling_ticket_outcome(
                     category=None,
                     action_type=None,
                     outcome="skipped_unmatched_usecase",
-                    usecase=self.settings.usecase.name,
+                    usecase=resolved_usecase.name if resolved_usecase is not None else None,
                 )
                 return "skipped_unmatched_usecase"
             ensure_ticket_not_already_processed(
