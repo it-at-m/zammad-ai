@@ -443,7 +443,22 @@ def test_validate_usecases_rejects_per_usecase_kafka_override() -> None:
         ),
     ]
 
-    with pytest.raises(ValueError, match="must not override 'kafka' settings"):
+    with pytest.raises(ValueError, match="must not override root-only settings: kafka"):
+        _validate_usecases(usecases)
+
+
+@pytest.mark.parametrize("key", ["api", "langfuse_enabled", "router", "usecases"])
+def test_validate_usecases_rejects_other_root_only_overrides(key: str) -> None:
+    """Shared application settings cannot be changed by one usecase."""
+    usecases = [
+        UseCaseSettings(
+            name="support",
+            match=[UseCaseMatch(request_type="support")],
+            config={key: {}},
+        ),
+    ]
+
+    with pytest.raises(ValueError, match=rf"root-only settings: {key}"):
         _validate_usecases(usecases)
 
 
