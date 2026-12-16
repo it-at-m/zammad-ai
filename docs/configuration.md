@@ -20,7 +20,6 @@ Main settings live in `zammad-ai-workflow/app/settings/` and are loaded by `zamm
 
 - `usecases`: at least one usecase definition with `name`, `description`, `match`/`polling_match` rules, and optional per-usecase `config` overrides; a root-level `usecase` block is not supported
 - `router`: usecase routing settings (`usecase_config_dir`, `unmatched_policy`, `fallback_usecase`)
-- `genai`: model provider, chat model, embedding model, and retry settings
 - `genai`: model provider, chat model, embedding model, retry settings, and context-window reserves used to trim answer-agent context
 - `zammad`: REST API or EAI connection settings, knowledge base ID, and document parsing config
 - `kafka`: broker URL, topic names, retry policy, client ID, group ID, and mTLS security
@@ -33,7 +32,7 @@ Main settings live in `zammad-ai-workflow/app/settings/` and are loaded by `zamm
 - `log`: log format and level
 - `preparser`: optional preprocessing before LLM calls
 - `max_user_text_length`: input truncation limit
-- `recursion_limit`: agent recursion cap
+- `recursion_limit`: lower bound for the agent recursion cap; the effective value is raised automatically when required by `pipeline.max_agent_turns` and judge repairs
 - `mode`: `production`, `development`, or `unittest`
 
 ### Common Secrets

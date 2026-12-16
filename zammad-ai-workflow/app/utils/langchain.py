@@ -11,12 +11,29 @@ from app.settings import ZammadAISettings, get_settings
 
 T = TypeVar("T")
 
+# A model turn in the embedded agent graph consumes up to three LangGraph
+# supersteps. The outer graph also needs entry, judge, formatting, and response
+# guardrail steps; repairs re-enter the loop twice each.
+AGENT_LOOP_SUPERSTEPS_PER_TURN = 3
+AGENT_GRAPH_FIXED_SUPERSTEPS = 7
+AGENT_GRAPH_SUPERSTEPS_PER_REPAIR = 2
+
+
+def minimum_agent_recursion_limit(settings: ZammadAISettings) -> int:
+    """Return the minimum recursion limit needed for the configured agent budgets."""
+    return (
+        AGENT_LOOP_SUPERSTEPS_PER_TURN * settings.pipeline.max_agent_turns
+        + AGENT_GRAPH_FIXED_SUPERSTEPS
+        + AGENT_GRAPH_SUPERSTEPS_PER_REPAIR * settings.answer.judge.max_repairs
+    )
+
 
 def with_recursion_limit(config: RunnableConfig, settings: ZammadAISettings | None = None) -> RunnableConfig:
-    """Return a RunnableConfig with a bounded LangGraph recursion limit."""
+    """Return a RunnableConfig sized for the configured agent budgets."""
     if settings is None:
         settings = get_settings()
-    return RunnableConfig({**config, "recursion_limit": settings.recursion_limit})
+    recursion_limit = max(settings.recursion_limit, minimum_agent_recursion_limit(settings))
+    return RunnableConfig({**config, "recursion_limit": recursion_limit})
 
 
 def extract_structured_response(

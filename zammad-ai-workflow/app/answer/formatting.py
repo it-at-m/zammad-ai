@@ -17,6 +17,7 @@ async def format_answer(
     format_prompt: str,
     format_langfuse_prompt: Any,
     session_id: str | None = None,
+    tags: list[str] | None = None,
 ) -> AnswerCandidate:
     """Format the answer of the agent.
 
@@ -29,6 +30,7 @@ async def format_answer(
         format_langfuse_prompt (Any): Langfuse prompt object attached to the prompt template;
             None to skip.
         session_id (str | None): Session id propagated to Langfuse. Defaults to None.
+        tags (list[str] | None): Langfuse tags propagated to the formatting span.
     """
     prompt_template = ChatPromptTemplate(
         messages=[
@@ -46,7 +48,7 @@ async def format_answer(
     )
     structured_model = chat_model.with_structured_output(AnswerCandidate)
     chain = prompt_template | structured_model
-    with propagate_attributes(session_id=session_id):
+    with propagate_attributes(session_id=session_id, tags=tags or []):
         result = await chain.ainvoke(
             {"answer_payload": structured_response.model_dump_json(indent=2)},
             config=config,

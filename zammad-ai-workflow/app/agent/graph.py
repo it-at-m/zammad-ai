@@ -94,6 +94,10 @@ MISSING_SUBMISSION_REASONING: str = (
     "although turn budget was still available."
 )
 
+MISSING_ROUTING_REASONING: str = (
+    "No answer was generated because the agent ended the run without resolving a category and action."
+)
+
 KBContextBuilder = Callable[[Any, BaseChatModel, Sequence[Any]], Awaitable[str]]
 FormatAnswer = Callable[..., Awaitable[AnswerCandidate]]
 
@@ -477,7 +481,8 @@ def build_judge_node(
         context = runtime.context
         action = context.action
         if action is None:
-            raise TriageError("No action was resolved for the run", retryable=False)
+            context.submitted_answer = NoAnswerPossible(reasoning=MISSING_ROUTING_REASONING)
+            return _judge_route("format", outcome="no routing outcome; no-answer fallback generated")
         if action.type == ActionTypes.NoAction:
             category_name: str = context.category.name if context.category is not None else ""
             context.submitted_answer = no_action_answer(action, category_name)
