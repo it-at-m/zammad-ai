@@ -13,7 +13,7 @@ from structlog.contextvars import clear_contextvars
 from app.models.answer import AnswerCandidate, NoAnswerPossible, StaticAnswer
 from app.models.api_v1 import AnswerOutput
 from app.preparser.service import PreparserService
-from app.settings.settings import ZammadAISettings, get_settings
+from app.settings import ZammadAISettings, get_settings
 from app.usecases.registry import UseCaseRegistry
 from app.utils.logging import bind_usecase, getLogger
 

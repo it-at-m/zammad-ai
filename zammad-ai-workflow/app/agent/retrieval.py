@@ -122,6 +122,13 @@ async def search_knowledgebase(
         raise ToolException("Failed to retrieve documents from Knowledge Base") from e
 
 
+# The module-level retrieval tools are always used inside an agent loop, so they are
+# exported with expected failures (retrieval errors) surfaced to the agent instead of
+# aborting the run.
+search_dlf = _enable_expected_tool_failures(search_dlf)
+search_knowledgebase = _enable_expected_tool_failures(search_knowledgebase)
+
+
 def build_law_tool(law: LawToolSettings) -> BaseTool:
     """Create a retrieval tool scoped to one configured law."""
     law_id = law.id

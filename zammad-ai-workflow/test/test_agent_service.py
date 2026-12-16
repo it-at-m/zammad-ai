@@ -60,7 +60,7 @@ class FakeQdrantKBClient(QdrantKBClient):
 
 
 async def _fake_kb_context(runtime: Any, query_model: Any, messages: Any) -> str:
-    """Stub KB context builder standing in for the exported legacy helper."""
+    """Stub KB context builder standing in for `build_kb_context`."""
     del runtime, query_model, messages
     return "KB context"
 
@@ -84,7 +84,7 @@ def make_service(
         del session_id
         return candidate
 
-    monkeypatch.setattr(service_module, "_format_answer", _fake_format)
+    monkeypatch.setattr(service_module, "format_answer", _fake_format)
     guardrails = FakeGuardrails(input_results=[True], response_results=[True])
     service = AgentService(
         settings=settings,

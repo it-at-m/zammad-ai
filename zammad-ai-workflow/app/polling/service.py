@@ -16,8 +16,8 @@ from app.errors import (
 from app.metrics import record_polling_cycle, record_polling_ticket_outcome
 from app.models.triage import TriageResult
 from app.models.zammad import ZammadTicket
+from app.settings import ZammadAISettings
 from app.settings.polling import PollingSettings
-from app.settings.settings import ZammadAISettings
 from app.usecases.resolver import UseCaseResolver
 from app.utils.logging import getLogger, usecase_logging
 from app.utils.status import track_activity

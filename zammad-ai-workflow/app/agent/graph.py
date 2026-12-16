@@ -8,7 +8,7 @@ with deterministic nodes:
   when the input is blocked, so the ActionService blocked-answer handling keeps
   working unchanged.
 - `kb_seed` seeds the knowledge-base context once at entry through the injected
-  builder (in production `_build_kb_context` from `app.answer.middleware`), so the
+  builder (in production `build_kb_context` from `app.answer.middleware`), so the
   loop's knowledge-base middleware skips its own query generation.
 - `agent_loop` is the `create_agent` loop built by `build_agent_loop`, embedded as
   a subgraph node; its submit gate, deterministic loop exit, and turn budget end
@@ -342,8 +342,8 @@ def build_kb_seed_node(
     return kb_seed_node
 
 
-def _no_action_answer(action: Action, category_name: str) -> NoAnswerPossible:
-    """Build the legacy no-answer payload for a `NoAction` action.
+def no_action_answer(action: Action, category_name: str) -> NoAnswerPossible:
+    """Build the deterministic no-answer payload for a `NoAction` action.
 
     Parameters:
         action (Action): The resolved no-action.
@@ -480,7 +480,7 @@ def build_judge_node(
             raise TriageError("No action was resolved for the run", retryable=False)
         if action.type == ActionTypes.NoAction:
             category_name: str = context.category.name if context.category is not None else ""
-            context.submitted_answer = _no_action_answer(action, category_name)
+            context.submitted_answer = no_action_answer(action, category_name)
             return _judge_route("format", outcome=f"resolved NoAction action '{action.name}'; no answer generated")
         if action.type == ActionTypes.StaticAnswer:
             context.submitted_answer = _static_answer(action)

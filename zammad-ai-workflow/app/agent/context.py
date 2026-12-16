@@ -32,7 +32,7 @@ Contract:
   made; the counter lives in the context, so the budget spans repair re-entries
   into the loop subgraph. The judge node maps an unsubmitted exhausted run to the
   `NoAnswerPossible` path.
-- `knowledgebase_context` is seeded once at graph entry by the `_build_kb_context`
+- `knowledgebase_context` is seeded once at graph entry by the `build_kb_context`
   helper exported from `app.answer.middleware`; the knowledge-base middleware then
   skips its own query generation.
 """

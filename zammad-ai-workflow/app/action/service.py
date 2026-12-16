@@ -10,7 +10,7 @@ from app.metrics import record_kafka_ticket_outcome
 from app.models.answer import AnswerCandidate, AnswerResult, NoAnswerPossible, StaticAnswer
 from app.models.triage import TriageResult
 from app.observe.langfuse import LangfuseClient
-from app.settings.settings import ZammadAISettings
+from app.settings import ZammadAISettings
 from app.settings.triage import ActionTypes
 from app.settings.zammad import ZammadAPISettings, ZammadEAISettings
 from app.utils.logging import getLogger

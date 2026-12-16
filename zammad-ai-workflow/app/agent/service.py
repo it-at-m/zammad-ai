@@ -38,18 +38,16 @@ from langchain_core.runnables import RunnableConfig
 from langfuse.model import PromptClient
 
 from app.agent.context import AgentContext
-from app.agent.graph import _no_action_answer, build_agent_graph, build_agent_loop, build_triage_graph
+from app.agent.graph import build_agent_graph, build_agent_loop, build_triage_graph, no_action_answer
 from app.agent.prompts import ConfiguredRoutingPromptAssembler
-from app.agent.retrieval import _enable_expected_tool_failures, build_law_tool, search_dlf, search_knowledgebase
+from app.agent.retrieval import build_law_tool, search_dlf, search_knowledgebase
 from app.agent.routing import RuleActionResolver, build_route_tool
 from app.agent.tools import build_submit_tools
 from app.answer.dlf import DLFClient
+from app.answer.formatting import format_answer
 from app.answer.judge import JudgeHandler
 from app.answer.knowledgebase import QdrantKBClient
-
-# `_format_answer` is the legacy format chain exported by `app.answer.middleware`
-# for the agentic pipeline; the leading underscore follows the existing module.
-from app.answer.middleware import _format_answer, build_kb_context
+from app.answer.middleware import build_kb_context
 from app.errors import (
     ActionExecutionError,
     AnswerError,
@@ -66,7 +64,7 @@ from app.observe.langfuse import LangfuseClient, generate_session_id
 from app.preparser.service import PreparserService, get_preparser_service
 from app.settings import ZammadAISettings
 from app.settings.answer import PromptSourceConfig
-from app.settings.triage import Category
+from app.settings.triage import Action, Category
 from app.settings.zammad import ZammadAPISettings, ZammadEAISettings
 from app.triage.genai_handler import GenAIHandler
 from app.utils.context_builders import (
@@ -245,9 +243,9 @@ class AgentService:
             if settings.answer.dlf is not None
             else None
         )
-        retrieval_tools: list[BaseTool] = [_enable_expected_tool_failures(search_knowledgebase)]
+        retrieval_tools: list[BaseTool] = [search_knowledgebase]
         if settings.answer.dlf is not None:
-            retrieval_tools.append(_enable_expected_tool_failures(search_dlf))
+            retrieval_tools.append(search_dlf)
         for law in settings.answer.laws:
             retrieval_tools.append(build_law_tool(law))
         law_ids_by_tool_name = {build_law_tool_name(law.id): law.id for law in settings.answer.laws}
@@ -337,7 +335,7 @@ class AgentService:
             )
             return PipelineResult(
                 triage=triage_result,
-                answer=AnswerResult(response=_no_action_answer(self.no_action, self.no_category.name), trace_id=None),
+                answer=AnswerResult(response=no_action_answer(self.no_action, self.no_category.name), trace_id=None),
             )
 
         customer_message: str = ticket.articles[0].text
@@ -440,7 +438,7 @@ class AgentService:
                     confidence=1.0,
                     extracted_values=None,
                 ),
-                answer=AnswerResult(response=_no_action_answer(self.no_action, self.no_category.name), trace_id=None),
+                answer=AnswerResult(response=no_action_answer(self.no_action, self.no_category.name), trace_id=None),
             )
 
         # Run preparser first (may be a no-op when disabled), mirroring run_ticket.
@@ -475,12 +473,7 @@ class AgentService:
             TriageError: The graph run failed, or the loop finished without an answer
                 payload; retryable.
         """
-        context = AgentContext(
-            qdrant_kb_client=self.qdrant_kb_client,
-            dlf_client=self.dlf_client,
-            user_text=customer_message,
-            session_id=session_id,
-        )
+        context = self._build_context(customer_message, session_id)
         try:
             await self.ticket_graph.ainvoke(
                 {"messages": [HumanMessage(content=customer_message)]},
@@ -550,12 +543,7 @@ class AgentService:
         if not session_id:
             session_id = generate_session_id()
 
-        context = AgentContext(
-            qdrant_kb_client=self.qdrant_kb_client,
-            dlf_client=self.dlf_client,
-            user_text=text,
-            session_id=session_id,
-        )
+        context = self._build_context(text, session_id)
         try:
             await self.triage_graph.ainvoke(
                 {"messages": [HumanMessage(content=text)]},
@@ -630,14 +618,7 @@ class AgentService:
         # The category is passed through as prompt context exactly like the legacy
         # `ActionService.get_answer`, which never validated the category name; a
         # synthetic category keeps that behavior while satisfying the submit gate.
-        context = AgentContext(
-            qdrant_kb_client=self.qdrant_kb_client,
-            dlf_client=self.dlf_client,
-            user_text=text,
-            session_id=session_id,
-            category=Category(name=category),
-            action=action_obj,
-        )
+        context = self._build_context(text, session_id, category=Category(name=category), action=action_obj)
         try:
             await self.answer_graph.ainvoke(
                 {"messages": [HumanMessage(content=text)]},
@@ -712,6 +693,35 @@ class AgentService:
             return RunnableConfig()
         return self.langfuse_client.build_config(session_id=session_id)
 
+    def _build_context(
+        self,
+        user_text: str,
+        session_id: str,
+        *,
+        category: Category | None = None,
+        action: Action | None = None,
+    ) -> AgentContext:
+        """Build the run context with the facade's retrieval clients and prepared input.
+
+        Parameters:
+            user_text (str): The prepared ticket message the loop operates on.
+            session_id (str): The run's Langfuse session id.
+            category (Category | None): Pre-resolved category for answer mode; None in
+                ticket and triage mode, where `route_request` resolves it.
+            action (Action | None): Pre-resolved action for answer mode; None otherwise.
+
+        Returns:
+            AgentContext: The context for one graph invocation.
+        """
+        return AgentContext(
+            qdrant_kb_client=self.qdrant_kb_client,
+            dlf_client=self.dlf_client,
+            user_text=user_text,
+            session_id=session_id,
+            category=category,
+            action=action,
+        )
+
     def _build_loop(self, tools: list[BaseTool], law_ids_by_tool_name: dict[str, str]) -> Any:
         """Build the agent loop for one mode with the unified middleware stack.
 
@@ -737,7 +747,7 @@ class AgentService:
         )
 
     async def _format_answer(self, candidate: AnswerCandidate, *, session_id: str | None = None) -> AnswerCandidate:
-        """Format the drafted answer through the legacy format chain.
+        """Format the drafted answer through the format chain.
 
         Parameters:
             candidate (AnswerCandidate): Draft answer whose response and subject are reformatted.
@@ -746,7 +756,7 @@ class AgentService:
         Returns:
             AnswerCandidate: The formatted answer payload.
         """
-        return await _format_answer(
+        return await format_answer(
             self.format_chat_model,
             candidate,
             self.langfuse_client,
