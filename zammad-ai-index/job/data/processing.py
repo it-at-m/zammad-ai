@@ -132,7 +132,8 @@ def _create_vector_metadata(
 
     """
     answer_url = None
-    assert settings.zammad.knowledge_base_id is not None
+    if settings.zammad.knowledge_base_id is None:
+        raise ValueError("Target knowledge base ID must be resolved before creating vector metadata")
     if settings.zammad.base_url:
         answer_url = f"{settings.zammad.base_url}#knowledge_base/{settings.zammad.knowledge_base_id}/locale/de-de/answer/{answer.id}"
 

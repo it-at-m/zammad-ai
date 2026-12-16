@@ -6,6 +6,9 @@ from pydantic import BaseModel, Field, model_validator
 
 from .law import LawConfig
 
+ALLOWED_QDRANT_OVERRIDES = frozenset({"collection_name"})
+ALLOWED_ZAMMAD_OVERRIDES = frozenset({"knowledge_base_id", "category_ids", "rss_feed_token"})
+
 
 class IndexTargetSettings(BaseModel):
     """Overrides for one indexing target.
@@ -32,7 +35,13 @@ class IndexTargetSettings(BaseModel):
 
     @model_validator(mode="after")
     def _validate_unique_law_ids(self) -> "IndexTargetSettings":
-        """Ensure no duplicate law IDs are configured for this target."""
+        """Validate target-specific overrides and ensure unique law IDs."""
+        unknown_qdrant = sorted(set(self.qdrant) - ALLOWED_QDRANT_OVERRIDES)
+        if unknown_qdrant:
+            raise ValueError(f"Target '{self.name}' has unsupported qdrant overrides: {', '.join(unknown_qdrant)}")
+        unknown_zammad = sorted(set(self.zammad) - ALLOWED_ZAMMAD_OVERRIDES)
+        if unknown_zammad:
+            raise ValueError(f"Target '{self.name}' has unsupported zammad overrides: {', '.join(unknown_zammad)}")
         ids = [law.id for law in self.laws]
         duplicates = sorted({law_id for law_id in ids if ids.count(law_id) > 1})
         if duplicates:
