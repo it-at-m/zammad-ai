@@ -419,10 +419,10 @@ async def test_transient_group_name_failure_is_retried_without_marking(
 
 
 @pytest.mark.asyncio
-async def test_vanished_group_marks_ticket_processed(
+async def test_vanished_group_is_reconsidered_on_later_cycles(
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
-    """A ticket whose group no longer exists must be skipped as unmatched and marked processed."""
+    """An unmatched ticket stays eligible when its group metadata changes later."""
     usecase = UseCaseSettings(name="example-usecase", polling_match=[PollingMatch(group_name="Example Group")])
     settings = _make_settings(settings_factory)
     settings = settings_factory(polling=settings.polling, usecases=[usecase], usecase=usecase)
@@ -434,4 +434,6 @@ async def test_vanished_group_marks_ticket_processed(
     await service._run_cycle()
 
     run_ticket.assert_not_awaited()
-    assert 1 in service._processed
+    assert 1 not in service._processed
+    await service._run_cycle()
+    assert client.get_ticket.await_count == 2
