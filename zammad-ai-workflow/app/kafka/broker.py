@@ -345,7 +345,8 @@ def build_router(settings: ZammadAISettings, registry: UseCaseRegistry | None = 
                 except AckMessage:
                     raise
                 except Exception as e:
-                    assert active_settings.triage is not None
+                    if active_settings.triage is None:
+                        raise RuntimeError("Active usecase has no triage settings")
                     await _handle_processing_exception(
                         e,
                         ticket_id=ticket_id,
