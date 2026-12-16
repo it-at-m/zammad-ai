@@ -412,11 +412,8 @@ class ActionService:
             try:
                 output = output.replace("<br>", "\n").strip()
                 token_output = output if output else trace_id
-                salt: str = (
-                    self.settings.frontend.feedback.salt.get_secret_value()
-                    if self.settings.frontend.feedback.salt
-                    else ""
-                )
+                configured_salt = self.settings.frontend.feedback.salt
+                salt = configured_salt.get_secret_value() if configured_salt is not None else ""
                 token = compute_feedback_token(inp=input, out=token_output, salt=salt)
             except Exception:
                 token = ""

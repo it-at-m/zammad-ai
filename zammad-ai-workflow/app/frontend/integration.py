@@ -78,7 +78,7 @@ def mount_feedback_frontend(
     feedback_salts = {
         name: salt.get_secret_value()
         for name, usecase in usecases.items()
-        if (salt := usecase.frontend.feedback.salt) is not None
+        if (salt := usecase.frontend.feedback.salt) is not None and salt.get_secret_value()
     }
     feedback = build_feedback_frontend(
         settings.frontend,
