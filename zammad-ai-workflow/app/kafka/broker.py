@@ -12,6 +12,7 @@ from prometheus_client import REGISTRY
 from pydantic import ValidationError
 
 from app.action.service import ActionService
+from app.agent.service import AgentService, PipelineResult
 from app.errors import KafkaPayloadError, UnmatchedUsecaseError
 from app.kafka.helper import (
     USECASE_HEADER,
@@ -31,7 +32,6 @@ from app.models.triage import TriageResult
 from app.models.zammad import ZammadTicket
 from app.observe.langfuse import generate_session_id
 from app.settings import ZammadAISettings
-from app.triage.triage import TriageService
 from app.usecases.registry import UseCaseRegistry
 from app.usecases.resolver import UseCaseResolver
 from app.utils.logging import getLogger, usecase_logging
@@ -47,7 +47,7 @@ logger: Logger = getLogger(name="zammad-ai.kafka.broker")
 async def _process_ticket_event(
     *,
     settings: ZammadAISettings,
-    triage_service: TriageService,
+    agent_service: AgentService,
     action_service: ActionService,
     event: Event | dict[str, object],
     group_state: dict[str, int | str | None],
@@ -60,7 +60,7 @@ async def _process_ticket_event(
 
     Parameters:
         settings (ZammadAISettings): Active usecase runtime settings for the event.
-        triage_service (TriageService): Triage service used to categorize the ticket.
+        agent_service (AgentService): Agentic pipeline facade used to triage the ticket and generate the answer.
         action_service (ActionService): Action service used to execute the triage result.
         event (Event | dict[str, object]): Raw Kafka event payload.
         group_state (dict[str, int | str | None]): Mutable state shared with the caller across processing steps.
@@ -108,7 +108,7 @@ async def _process_ticket_event(
     if record_processed_event:
         record_processed_main_kafka_event()
 
-    zammad_client: BaseZammadClient = triage_service.zammad_client
+    zammad_client: BaseZammadClient = agent_service.zammad_client
     try:
         ticket: ZammadTicket = await zammad_client.get_ticket(id=ticket_id)
     except TicketNotFoundError as e:
@@ -173,7 +173,8 @@ async def _process_ticket_event(
     else:
         original_group_id = None
 
-    result: TriageResult = await triage_service.perform_triage(ticket=ticket, session_id=session_id)
+    pipeline: PipelineResult = await agent_service.run_ticket(ticket=ticket, session_id=session_id)
+    result: TriageResult = pipeline.triage
     group_state["category"] = result.category.name
     group_state["action_type"] = result.action.type.value
     logger.debug(
@@ -189,6 +190,7 @@ async def _process_ticket_event(
     await action_service.execute_action(
         ticket_id=ticket_id,
         triage=result,
+        answer_result=pipeline.answer,
         original_group_id=original_group_id,
         original_group_name=original_group_name,
         allow_in_ai_group=allow_in_ai_group,
@@ -244,7 +246,7 @@ def build_router(settings: ZammadAISettings, registry: UseCaseRegistry | None = 
 
     def runtime_for_event(
         event: Event | dict[str, object],
-    ) -> tuple[ZammadAISettings, TriageService, ActionService, str]:
+    ) -> tuple[ZammadAISettings, AgentService, ActionService, str]:
         try:
             parsed = Event.model_validate(event)
         except ValidationError as e:
@@ -283,7 +285,7 @@ def build_router(settings: ZammadAISettings, registry: UseCaseRegistry | None = 
         runtime = registry.runtimes.get(definition.name)
         if runtime is None:
             raise KafkaPayloadError("Resolved Kafka usecase runtime is not available")
-        return runtime.settings, runtime.triage_service, runtime.action_service, definition.name
+        return runtime.settings, runtime.agent_service, runtime.action_service, definition.name
 
     broker = router.broker
 
@@ -299,7 +301,7 @@ def build_router(settings: ZammadAISettings, registry: UseCaseRegistry | None = 
         async with track_activity():
             group_state: dict[str, int | str | None] = {}
             try:
-                active_settings, active_triage, active_action, usecase = runtime_for_event(event)
+                active_settings, active_agent, active_action, usecase = runtime_for_event(event)
             except AckMessage:
                 raise
             except UnmatchedUsecaseError as e:
@@ -322,7 +324,7 @@ def build_router(settings: ZammadAISettings, registry: UseCaseRegistry | None = 
                     logger.debug("Resolved Kafka event usecase")
                     await _process_ticket_event(
                         settings=active_settings,
-                        triage_service=active_triage,
+                        agent_service=active_agent,
                         action_service=active_action,
                         event=event,
                         group_state=group_state,
@@ -331,7 +333,7 @@ def build_router(settings: ZammadAISettings, registry: UseCaseRegistry | None = 
                     original_group_id = _get_group_state_int(group_state, "original_group_id")
                     if original_group_id is not None and ticket_id is not None:
                         await _restore_ticket_group(
-                            zammad_client=active_triage.zammad_client,
+                            zammad_client=active_agent.zammad_client,
                             ticket_id=ticket_id,
                             group_id=original_group_id,
                             handler_stage="restore_ticket_group",
@@ -350,7 +352,7 @@ def build_router(settings: ZammadAISettings, registry: UseCaseRegistry | None = 
                         category_wrong_retry_confidence_threshold=active_settings.triage.category_wrong_retry_confidence_threshold,
                         broker=broker,
                         settings=active_settings,
-                        zammad_client=active_triage.zammad_client,
+                        zammad_client=active_agent.zammad_client,
                         event=Event.model_validate(event) if not isinstance(event, Event) else event,
                         original_group_id=_get_group_state_int(group_state, "original_group_id"),
                         retry_count=0,
@@ -397,7 +399,7 @@ def build_router(settings: ZammadAISettings, registry: UseCaseRegistry | None = 
                     raise AckMessage()
                 logger.warning("Kafka retry is missing a usecase header; resolving from its payload.")
                 try:
-                    active_settings, active_triage, active_action, usecase_name = runtime_for_event(event)
+                    active_settings, active_agent, active_action, usecase_name = runtime_for_event(event)
                 except KafkaPayloadError as e:
                     logger.error("Dropping Kafka retry with an unresolved payload.", exc_info=True)
                     record_kafka_ticket_outcome(
@@ -407,9 +409,9 @@ def build_router(settings: ZammadAISettings, registry: UseCaseRegistry | None = 
                     )
                     raise AckMessage() from e
             else:
-                active_settings, active_triage, active_action = (
+                active_settings, active_agent, active_action = (
                     runtime.settings,
-                    runtime.triage_service,
+                    runtime.agent_service,
                     runtime.action_service,
                 )
             with usecase_logging(usecase_name):
@@ -437,7 +439,7 @@ def build_router(settings: ZammadAISettings, registry: UseCaseRegistry | None = 
                 try:
                     await _process_ticket_event(
                         settings=active_settings,
-                        triage_service=active_triage,
+                        agent_service=active_agent,
                         action_service=active_action,
                         event=event,
                         group_state=group_state,
@@ -450,7 +452,7 @@ def build_router(settings: ZammadAISettings, registry: UseCaseRegistry | None = 
                         parsed_original_group_id = _get_group_state_int(group_state, "original_group_id")
                     if parsed_original_group_id is not None and ticket_id is not None:
                         await _restore_ticket_group(
-                            zammad_client=active_triage.zammad_client,
+                            zammad_client=active_agent.zammad_client,
                             ticket_id=ticket_id,
                             group_id=parsed_original_group_id,
                             handler_stage="restore_ticket_group",
@@ -472,7 +474,7 @@ def build_router(settings: ZammadAISettings, registry: UseCaseRegistry | None = 
                         category_wrong_retry_confidence_threshold=active_settings.triage.category_wrong_retry_confidence_threshold,
                         broker=broker,
                         settings=active_settings,
-                        zammad_client=active_triage.zammad_client,
+                        zammad_client=active_agent.zammad_client,
                         event=Event.model_validate(event) if not isinstance(event, Event) else event,
                         original_group_id=parsed_original_group_id,
                         retry_count=parsed_retry_count,

@@ -4,14 +4,15 @@ from copy import deepcopy
 from typing import Any
 
 from app.action.service import ActionService
+from app.agent.service import AgentService
 from app.answer.service import AnswerService
 from app.guardrails.http_client import GuardrailService
 from app.preparser.service import PreparserService
 from app.settings import ZammadAISettings
 from app.settings.usecase import UseCaseSettings
-from app.triage.triage import TriageService
 from app.usecases.resolver import UseCaseResolver
 from app.utils.logging import getLogger, usecase_logging
+from app.zammad import BaseZammadClient, build_zammad_client
 
 logger = getLogger("zammad-ai.usecases.registry")
 
@@ -25,26 +26,28 @@ class UseCaseRuntime:
         self.settings = settings
         self.guardrail_service = guardrail_service
         self.preparser_service = PreparserService(settings=settings.preparser)
-        self.triage_service = TriageService(
-            settings=settings,
-            guardrail_service=guardrail_service,
-            preparser_service=self.preparser_service,
-            owns_guardrail_service=False,
-        )
+        self.zammad_client: BaseZammadClient = build_zammad_client(settings.zammad)
         self.answer_service = AnswerService(settings=settings, guardrail_service=guardrail_service)
         self.action_service = ActionService(
             settings=settings,
             answer_service=self.answer_service,
             guardrail_service=guardrail_service,
-            zammad_client=self.triage_service.zammad_client,
+            zammad_client=self.zammad_client,
             owns_guardrail_service=False,
+        )
+        self.agent_service = AgentService(
+            settings=settings,
+            guardrail_service=guardrail_service,
+            preparser_service=self.preparser_service,
+            zammad_client=self.zammad_client,
         )
 
     async def cleanup(self) -> None:
         """Close resources owned by this runtime.
 
-        The runtime is the sole owner of its guardrail service; the dependent services
-        hold non-owning references, so the guardrail client is closed exactly once here.
+        The runtime is the sole owner of its guardrail service and Zammad client; the
+        dependent services hold non-owning references, so both are closed exactly once
+        here.
         """
         first_error: Exception | None = None
         try:
@@ -53,11 +56,17 @@ class UseCaseRuntime:
             first_error = e
             logger.error("Failed to clean up answer service during usecase runtime cleanup", exc_info=True)
         try:
-            await self.triage_service.cleanup()
+            await self.agent_service.cleanup()
         except Exception as e:
             if first_error is None:
                 first_error = e
-            logger.error("Failed to clean up triage service during usecase runtime cleanup", exc_info=True)
+            logger.error("Failed to clean up agent service during usecase runtime cleanup", exc_info=True)
+        try:
+            await self.zammad_client.close()
+        except Exception as e:
+            if first_error is None:
+                first_error = e
+            logger.error("Failed to close Zammad client during usecase runtime cleanup", exc_info=True)
         try:
             await self.guardrail_service.close()
         except Exception as e:

@@ -361,38 +361,6 @@ def fake_zammad_client(settings_factory: Callable[..., ZammadAISettings]) -> Fak
     return FakeZammadClient(settings=settings.zammad)
 
 
-class _ApiTriageStub:
-    """Triage service stub that answers with usecase-specific canned results."""
-
-    def __init__(self, usecase_name: str) -> None:
-        """Initialize the stub with the usecase name it stands in for."""
-        self.usecase_name = usecase_name
-        self.no_category = Category(name="Unknown")
-        self.no_action = Action(name="No Action", description="No action", type=ActionTypes.NoAction)
-
-    async def predict_category(self, *_args, **_kwargs) -> Any:
-        """Return a canned CategorizationResult naming the stub's usecase."""
-        from app.models.triage import CategorizationResult
-
-        return CategorizationResult(
-            category=Category(name=f"category-{self.usecase_name}"),
-            reasoning=f"stub:{self.usecase_name}",
-            confidence=1.0,
-        )
-
-    async def get_action_name(self, *_args, **_kwargs) -> str:
-        """Return the stub's default action name."""
-        return self.no_action.name
-
-    def _name_to_action(self, _action_name: str) -> Action:
-        """Return the stub's default Action regardless of the requested name."""
-        return self.no_action
-
-    async def cleanup(self) -> None:
-        """Perform no cleanup."""
-        return None
-
-
 class _ApiActionStub:
     """Action service stub that answers with a usecase-specific static answer."""
 
@@ -405,6 +373,59 @@ class _ApiActionStub:
         from app.models.answer import AnswerResult, StaticAnswer
 
         return AnswerResult(response=StaticAnswer(response=f"answer from {self.usecase_name}"))
+
+    async def cleanup(self) -> None:
+        """Perform no cleanup."""
+        return None
+
+
+class _ApiAgentStub:
+    """Agent service stub that answers with usecase-specific canned results."""
+
+    def __init__(self, usecase_name: str) -> None:
+        """Initialize the stub with the usecase name it stands in for."""
+        self.usecase_name = usecase_name
+
+    async def run_triage(self, text: str, session_id: str | None = None) -> Any:
+        """Return a canned TriageResult naming the stub's usecase."""
+        from app.models.triage import TriageResult
+        from app.settings.triage import Action, ActionTypes, Category
+
+        return TriageResult(
+            user_text=text,
+            session_id=session_id,
+            category=Category(name=f"category-{self.usecase_name}"),
+            action=Action(name="No Action", description="No action", type=ActionTypes.NoAction),
+            reasoning=f"stub:{self.usecase_name}",
+            confidence=1.0,
+            extracted_values=None,
+        )
+
+    async def run_answer(
+        self,
+        category: str,
+        action: str,
+        text: str,
+        session_id: str | None = None,
+        ticket_id: int | None = None,
+    ) -> Any:
+        """Return an AnswerResult with a static answer naming the stub's usecase."""
+        from app.models.answer import AnswerResult, StaticAnswer
+
+        return AnswerResult(response=StaticAnswer(response=f"answer from {self.usecase_name}"))
+
+    async def run_ticket_text(self, text: str, session_id: str | None = None) -> Any:
+        """Return a canned pipeline result naming the stub's usecase."""
+        from app.agent.service import PipelineResult
+        from app.models.answer import AnswerResult, StaticAnswer
+
+        return PipelineResult(
+            triage=await self.run_triage(text, session_id),
+            answer=AnswerResult(
+                response=StaticAnswer(response=f"ticket answer from {self.usecase_name}"),
+                trace_id=None,
+            ),
+        )
 
     async def cleanup(self) -> None:
         """Perform no cleanup."""
@@ -436,8 +457,8 @@ def _api_runtime(name: str, settings: ZammadAISettings) -> SimpleNamespace:
 
     return SimpleNamespace(
         settings=settings,
-        triage_service=_ApiTriageStub(name),
         action_service=_ApiActionStub(name),
+        agent_service=_ApiAgentStub(name),
         preparser_service=PreparserService(settings=PreparserSettings(enabled=False)),
     )
 
