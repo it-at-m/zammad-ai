@@ -53,6 +53,12 @@ class UseCaseRuntime:
             first_error = e
             logger.error("Failed to clean up agent service during usecase runtime cleanup", exc_info=True)
         try:
+            await self.action_service.cleanup()
+        except Exception as e:
+            if first_error is None:
+                first_error = e
+            logger.error("Failed to clean up action service during usecase runtime cleanup", exc_info=True)
+        try:
             await self.zammad_client.close()
         except Exception as e:
             if first_error is None:
