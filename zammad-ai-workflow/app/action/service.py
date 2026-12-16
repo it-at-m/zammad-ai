@@ -9,11 +9,10 @@ from app.errors import ActionExecutionError, AppError, GuardrailBlockedError, Gu
 from app.guardrails import GuardrailService, reset_guardrail_service
 from app.metrics import record_kafka_ticket_outcome
 from app.models.answer import AnswerCandidate, AnswerResult, NoAnswerPossible, StaticAnswer
-from app.models.triage import Action
+from app.models.triage import Action, TriageResult
 from app.settings.settings import ZammadAISettings
 from app.settings.triage import ActionTypes
 from app.settings.zammad import ZammadAPISettings, ZammadEAISettings
-from app.triage.triage import TriageResult
 from app.utils.logging import getLogger
 from app.utils.token import compute_feedback_token
 from app.zammad.api import ZammadAPIClient
@@ -64,8 +63,23 @@ class ActionService:
         original_group_name: str | None = None,
         allow_in_ai_group: bool = False,
         allow_no_answer_internal_note: bool = False,
+        answer_result: AnswerResult | None = None,
     ) -> None:
-        """Run the configured action for a ticket and publish or draft the answer."""
+        """Run the configured action for a ticket and publish or draft the answer.
+
+        Parameters:
+            ticket_id (int): ID of the ticket to execute the action for.
+            triage (TriageResult): The triage result holding the resolved category and action.
+            session_id (str | None): Langfuse session id used for the run.
+            original_group_id (int | None): Original group id to restore on retries.
+            original_group_name (str | None): Original group name to restore on retries.
+            allow_in_ai_group (bool): Whether tickets already in the AI group may be processed.
+            allow_no_answer_internal_note (bool): Whether a retry may proceed despite an existing no-answer internal note.
+            answer_result (AnswerResult | None): Pre-computed answer from the agentic
+                pipeline. When provided, `get_answer` is skipped entirely: the payload
+                and trace id are used as-is and the response guardrails are not
+                evaluated again, because the pipeline already evaluated them.
+        """
         effective_session_id: str | None = session_id or triage.session_id
         try:
             category: str = triage.category.name
@@ -88,19 +102,24 @@ class ActionService:
                     allow_in_ai_group=allow_in_ai_group,
                 )
 
-            answer_result = await self.get_answer(  # TODO what to do with documents here? Internal Note?
-                ticket_id=ticket_id,
-                category_name=category,
-                action_name=action,
-                user_text=triage.user_text,
-                session_id=effective_session_id,
-            )
-            if isinstance(answer_result, AnswerResult):
+            if answer_result is not None:
+                # The agentic pipeline already generated and guardrail-checked the answer.
                 response = answer_result.response
                 feedback_trace_id = answer_result.trace_id
             else:
-                response = answer_result
-                feedback_trace_id = None
+                answer_result = await self.get_answer(  # TODO what to do with documents here? Internal Note?
+                    ticket_id=ticket_id,
+                    category_name=category,
+                    action_name=action,
+                    user_text=triage.user_text,
+                    session_id=effective_session_id,
+                )
+                if isinstance(answer_result, AnswerResult):
+                    response = answer_result.response
+                    feedback_trace_id = answer_result.trace_id
+                else:
+                    response = answer_result
+                    feedback_trace_id = None
 
             if isinstance(response, NoAnswerPossible):
                 self.logger.info(f"No answer generated for ticket {ticket_id} with category {category}")
