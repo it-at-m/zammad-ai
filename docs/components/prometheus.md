@@ -30,7 +30,7 @@ Registered for dashboard continuity; emission moves to the agentic pipeline's tr
 
 ### Answer Metrics
 
-Collected while the answer service generates responses:
+Registered for dashboard continuity; emission moves to the agentic pipeline's answer-mode runs (see `docs/agent-loop-migration.md`):
 
 - `zammad_ai_answer_run_duration_seconds`
 - `zammad_ai_answer_runs_in_progress`

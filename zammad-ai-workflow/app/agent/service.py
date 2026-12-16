@@ -42,7 +42,7 @@ from app.agent.graph import _no_action_answer, build_agent_graph, build_agent_lo
 from app.agent.prompts import ConfiguredRoutingPromptAssembler
 from app.agent.routing import RuleActionResolver, build_route_tool
 from app.agent.tools import build_submit_tools
-from app.answer.agent import build_law_tool, search_dlf, search_knowledgebase
+from app.answer.agent import _enable_expected_tool_failures, build_law_tool, search_dlf, search_knowledgebase
 from app.answer.dlf import DLFClient
 from app.answer.judge import JudgeHandler
 from app.answer.knowledgebase import QdrantKBClient
@@ -109,12 +109,6 @@ class PipelineResult:
 
     triage: TriageResult
     answer: AnswerResult
-
-
-def _enable_expected_tool_failures(tool: BaseTool) -> BaseTool:
-    """Return a retrieval tool configured to surface expected failures to the agent."""
-    tool.handle_tool_error = True
-    return tool
 
 
 class AgentService:

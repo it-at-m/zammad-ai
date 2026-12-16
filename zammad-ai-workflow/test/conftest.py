@@ -340,12 +340,6 @@ class _ApiActionStub:
         """Initialize the stub with the usecase name it stands in for."""
         self.usecase_name = usecase_name
 
-    async def get_answer(self, *_args, **_kwargs) -> Any:
-        """Return an AnswerResult with a static answer naming the stub's usecase."""
-        from app.models.answer import AnswerResult, StaticAnswer
-
-        return AnswerResult(response=StaticAnswer(response=f"answer from {self.usecase_name}"))
-
     async def cleanup(self) -> None:
         """Perform no cleanup."""
         return None

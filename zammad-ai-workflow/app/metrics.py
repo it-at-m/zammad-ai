@@ -22,6 +22,19 @@ TRIAGE_RUNS_IN_PROGRESS = Gauge(
     documentation="Number of triage runs currently in progress.",
 )
 
+# Answer run metrics: definitions stay registered for dashboard continuity; the
+# emission moves to the agentic pipeline (see docs/agent-loop-migration.md).
+ANSWER_RUN_DURATION_SECONDS = Histogram(
+    name="zammad_ai_answer_run_duration_seconds",
+    documentation="Duration of answer runs in seconds.",
+    labelnames=("outcome",),
+)
+
+ANSWER_RUNS_IN_PROGRESS = Gauge(
+    name="zammad_ai_answer_runs_in_progress",
+    documentation="Number of answer runs currently in progress.",
+)
+
 KAFKA_TICKET_OUTCOMES_TOTAL = Counter(
     name="zammad_ai_kafka_ticket_outcomes_total",
     documentation="Total Kafka-driven ticket outcomes by triage category, action type, and outcome.",
