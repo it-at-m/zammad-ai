@@ -12,7 +12,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableConfig
-from langfuse import observe, propagate_attributes
+from langfuse import propagate_attributes
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from pydantic import BaseModel, Field, ValidationError
 from qdrant_client.models import Filter, IsEmptyCondition, PayloadField
@@ -479,7 +479,6 @@ def build_context_trimming_middleware(
     return context_trimming_middleware
 
 
-@observe(as_type="span")
 async def _format_answer(
     chat_model: BaseChatModel,
     structured_response: AnswerCandidate,
@@ -510,7 +509,9 @@ async def _format_answer(
         prompt_template.metadata = {"langfuse_prompt": format_langfuse_prompt}
 
     config: RunnableConfig = (
-        langfuse_client.build_config(session_id=session_id) if langfuse_client is not None else RunnableConfig()
+        langfuse_client.build_config(session_id=session_id, run_name="format_answer")
+        if langfuse_client is not None
+        else RunnableConfig()
     )
     structured_model = chat_model.with_structured_output(AnswerCandidate)
     chain = prompt_template | structured_model

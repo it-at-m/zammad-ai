@@ -12,7 +12,7 @@ from langchain.agents import create_agent
 from langchain.agents.structured_output import ToolStrategy
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableConfig, RunnableLambda
-from langfuse import observe, propagate_attributes
+from langfuse import propagate_attributes
 from langfuse.model import PromptClient
 
 from app.errors import classify_provider_error
@@ -116,7 +116,6 @@ class GenAIHandler:
 
         logger.info("GenAI handler initialized", extra={"stage": "startup"})
 
-    @observe(as_type="span")
     async def categorize_ticket(
         self,
         *,
@@ -146,7 +145,7 @@ class GenAIHandler:
         Returns:
             Structured categorization result from the model.
         """
-        session_id, config = self._build_runnable_config(session_id=session_id)
+        session_id, config = self._build_runnable_config(session_id=session_id, run_name="categorize_ticket")
         chain = (
             self._categorization_chain
             if system_prompt is None
@@ -200,7 +199,6 @@ class GenAIHandler:
             self._categorization_chain_overrides[key] = chain
         return chain
 
-    @observe(as_type="span")
     async def extract_days_since_request(
         self, *, message: str, today: str, session_id: str | None = None
     ) -> DaysSinceRequestResponse:
@@ -214,7 +212,7 @@ class GenAIHandler:
         Returns:
             Structured response containing extracted day offset information.
         """
-        session_id, config = self._build_runnable_config(session_id=session_id)
+        session_id, config = self._build_runnable_config(session_id=session_id, run_name="extract_days_since_request")
 
         try:
             logger.debug("Days-since-request invocation started", extra={"stage": "extract_days_since_request"})
@@ -235,7 +233,6 @@ class GenAIHandler:
             classified = classify_provider_error(e)
             raise classified from e
 
-    @observe(as_type="span")
     async def extract_processing_id(self, *, message: str, session_id: str | None = None) -> ProcessingIdResponse:
         """Extract a processing identifier from a ticket message.
 
@@ -246,7 +243,7 @@ class GenAIHandler:
         Returns:
             Structured response containing the extracted processing id.
         """
-        session_id, config = self._build_runnable_config(session_id=session_id)
+        session_id, config = self._build_runnable_config(session_id=session_id, run_name="extract_processing_id")
 
         try:
             logger.debug("Processing-id invocation started", extra={"stage": "extract_processing_id"})
@@ -327,11 +324,13 @@ class GenAIHandler:
         )
         return extract_structured_response(agent_result, expected_type)
 
-    def _build_runnable_config(self, session_id: str | None) -> tuple[str, RunnableConfig]:
+    def _build_runnable_config(self, session_id: str | None, run_name: str | None = None) -> tuple[str, RunnableConfig]:
         """Resolve session id and build runnable tracing configuration.
 
         Args:
             session_id: Optional external session identifier.
+            run_name: Optional LangChain run name used as the trace tree name of
+                the invoked chain (for example `categorize_ticket`).
 
         Returns:
             Tuple of resolved session id and LangChain runnable configuration.
@@ -340,5 +339,8 @@ class GenAIHandler:
         if not resolved_session_id:
             resolved_session_id = generate_session_id()
 
-        config: RunnableConfig = self.langfuse_client.build_config(session_id=resolved_session_id)
+        config: RunnableConfig = self.langfuse_client.build_config(
+            session_id=resolved_session_id,
+            run_name=run_name,
+        )
         return resolved_session_id, config

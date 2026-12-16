@@ -58,11 +58,13 @@ class FakeLangfuseClient:
         session_id: str | None = None,
         langfuse_prompt: object | None = None,
         prompt_version: int | None = None,
+        run_name: str | None = None,
     ) -> dict:
         """Return a deterministic config payload for LangChain invocation."""
         self.last_langfuse_prompt = langfuse_prompt
         self.last_prompt_version = prompt_version
-        return {"session_id": session_id}
+        self.last_run_name = run_name
+        return {"session_id": session_id, "run_name": run_name}
 
 
 class FakeJudgeHandler:
@@ -344,6 +346,7 @@ def test_judge_handler_builds_config_with_prompt_reference() -> None:
     _, config = handler._build_runnable_config(session_id="session-id")
 
     assert cast(dict[str, Any], config)["session_id"] == "session-id"
+    assert cast(dict[str, Any], config)["run_name"] == "judge_answer"
     assert getattr(handler.langfuse_client, "last_langfuse_prompt") is handler.langfuse_prompt
 
 

@@ -228,10 +228,13 @@ async def test_format_answer_links_langfuse_prompt_on_chat_prompt_template(monke
             self.last_langfuse_prompt: object | None = None
 
         def build_config(
-            self, session_id: str | None = None, langfuse_prompt: object | None = None
+            self,
+            session_id: str | None = None,
+            langfuse_prompt: object | None = None,
+            run_name: str | None = None,
         ) -> dict[str, object]:
             self.last_langfuse_prompt = langfuse_prompt
-            return {"session_id": session_id}
+            return {"session_id": session_id, "run_name": run_name}
 
     class FakeStructuredModel:
         def __init__(self) -> None:
