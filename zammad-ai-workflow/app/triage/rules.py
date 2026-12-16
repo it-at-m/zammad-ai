@@ -78,6 +78,7 @@ async def resolve_action_name(
     days_since_request = None
     days_since_request_extracted = False
     processing_id = None
+    processing_id_extracted = False
 
     # If no category or it's the no_category, always return no_action
     if not categorization_result.category or categorization_result.category.name == no_category_name:
@@ -105,12 +106,13 @@ async def resolve_action_name(
                             return condition.action_name
 
                     if condition.field == "processing_id":
-                        if processing_id is None:
+                        if not processing_id_extracted:
                             processing_result: ProcessingIdResponse = await handler.extract_processing_id(
                                 message=message,
                                 session_id=session_id,
                             )
                             processing_id = processing_result.processing_id
+                            processing_id_extracted = True
                         if get_operator_function(operator=condition.operator)(processing_id, condition.value):
                             return condition.action_name
             return rule.action_name

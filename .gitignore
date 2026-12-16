@@ -150,6 +150,7 @@ activemq-data/
 # Environments
 .env
 .envrc
+zammad-ai-workflow/config/usecases/*.yml
 .venv
 env/
 venv/

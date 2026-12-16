@@ -23,14 +23,14 @@ These metrics are labeled by HTTP method, resolved route path, and status code.
 
 ### Triage Metrics
 
-Collected while the triage service processes tickets:
+Emitted by the agentic pipeline's triage-mode runs:
 
 - `zammad_ai_triage_run_duration_seconds`
 - `zammad_ai_triage_runs_in_progress`
 
 ### Answer Metrics
 
-Collected while the answer service generates responses:
+Emitted by the agentic pipeline's answer-mode runs:
 
 - `zammad_ai_answer_run_duration_seconds`
 - `zammad_ai_answer_runs_in_progress`

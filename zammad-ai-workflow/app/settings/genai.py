@@ -61,6 +61,10 @@ class BaseGenAISettings(BaseModel):
         default=None,
         description="Model to use for answer evaluation (fallback to chat_model if not set)",
     )
+    format_model: str | None = Field(
+        default=None,
+        description="Model to use for answer formatting (fallback to answer_model, then chat_model)",
+    )
 
     triage_temperature: NonNegativeFloat = Field(
         description="Temperature for LLM responses (0.0 to 2.0)",
@@ -77,6 +81,11 @@ class BaseGenAISettings(BaseModel):
         default=0.0,
         le=2.0,
     )
+    format_temperature: NonNegativeFloat = Field(
+        description="Temperature for answer formatting model responses (0.0 to 2.0)",
+        default=0.0,
+        le=2.0,
+    )
 
     # Embedding configuration
     embedding_model: str = Field(
@@ -85,8 +94,11 @@ class BaseGenAISettings(BaseModel):
     )
 
 
-# OpenAI reasoning effort levels
-OpenAiEffortType = Literal["minimal", "low", "medium", "high"]
+# Reasoning effort levels for OpenAI-compatible chat completions.
+# GLM models served through the PrivateMode proxy only accept "none", "low",
+# "high", and "max" (default "max"); any other value ("minimal", "medium") is
+# silently mapped to "max" there. "none" switches reasoning off entirely.
+OpenAiEffortType = Literal["none", "minimal", "low", "medium", "high", "max"]
 
 
 class GenAIOpenAISettings(BaseGenAISettings):
@@ -113,6 +125,10 @@ class GenAIOpenAISettings(BaseGenAISettings):
     )
     judge_reasoning_effort: OpenAiEffortType | None = Field(
         description="Reasoning effort for judge model",
+        default=None,
+    )
+    format_reasoning_effort: OpenAiEffortType | None = Field(
+        description="Reasoning effort for the answer formatting model; None inherits the answer effort",
         default=None,
     )
 
@@ -152,6 +168,10 @@ class GenAIAnthropicSettings(BaseGenAISettings):
         description="Judge thinking configuration",
         default=None,
     )
+    format_thinking: ThinkingConfig | None = Field(
+        description="Answer formatting thinking configuration; None inherits the answer thinking configuration",
+        default=None,
+    )
     # Convenience shorthand for output effort
     triage_effort: AnthropicEffortType | None = Field(
         description="Default Anthropic effort level for triage operations",
@@ -163,6 +183,10 @@ class GenAIAnthropicSettings(BaseGenAISettings):
     )
     judge_effort: AnthropicEffortType | None = Field(
         description="Default Anthropic effort level for judge model",
+        default=None,
+    )
+    format_effort: AnthropicEffortType | None = Field(
+        description="Default Anthropic effort level for answer formatting; None inherits the answer effort",
         default=None,
     )
 

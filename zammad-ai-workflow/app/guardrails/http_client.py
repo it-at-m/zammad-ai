@@ -129,12 +129,6 @@ def get_guardrail_service(settings: GuardrailSettings | None = None) -> Guardrai
     return _service
 
 
-def reset_guardrail_service() -> None:
-    """Clear the shared GuardrailService singleton so it can be recreated."""
-    global _service
-    _service = None
-
-
 def is_guardrail_safe(guardrail_result: GuardrailResult | GuardrailResponseResult | None) -> bool:
     """Determine if the guardrail result is safe or not."""
     if guardrail_result is None:

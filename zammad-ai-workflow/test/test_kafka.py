@@ -12,6 +12,7 @@ from faststream.exceptions import AckMessage, NackMessage
 from faststream.kafka import TestKafkaBroker, Topic
 from pydantic import HttpUrl, SecretStr
 
+from app.agent.service import PipelineResult
 from app.errors import KafkaPayloadError, TriageCategoryWrongError, TriageError
 from app.kafka.broker import _process_ticket_event, build_router
 from app.kafka.helper import (
@@ -23,6 +24,7 @@ from app.kafka.helper import (
     _sleep_until_retry_after,
 )
 from app.metrics import KAFKA_EVENTS_TOTAL, KAFKA_TICKET_OUTCOMES_TOTAL, USECASE_TICKET_OUTCOMES_TOTAL
+from app.models.answer import AnswerResult, StaticAnswer
 from app.models.kafka import Event
 from app.models.triage import TriageResult
 from app.models.zammad import ZammadArticle, ZammadTicket
@@ -127,32 +129,37 @@ def valid_message() -> dict:
 
 
 @pytest.fixture
-def mock_triage() -> MagicMock:
-    """Create a MagicMock that simulates a Triage with a preset async `perform_triage` result.
+def mock_agent() -> MagicMock:
+    """Create a MagicMock that simulates an AgentService with a preset async `run_ticket` result.
 
     Returns:
-        MagicMock: A mock Triage object whose `perform_triage` is an AsyncMock returning a
-        TriageResult with a Category(name="Test"), Action(name="Keine_Aktion", description="No action", type=ActionTypes.No_Action),
+        MagicMock: A mock agent service whose `run_ticket` is an AsyncMock returning a
+        PipelineResult whose triage is a TriageResult with a Category(name="Test"),
+        Action(name="Keine_Aktion", description="No action", type=ActionTypes.NoAction),
         reasoning "Test reasoning", and confidence 0.95.
     """
-    triage = MagicMock()
+    agent = MagicMock()
     # Provide a zammad_client that returns a ticket when asked (router will call get_ticket)
-    triage.zammad_client = MagicMock()
-    triage.zammad_client.get_ticket = AsyncMock(
+    agent.zammad_client = MagicMock()
+    agent.zammad_client.get_ticket = AsyncMock(
         return_value=ZammadTicket(id=3720, articles=[ZammadArticle(id=1, ticket_id=3720, text="msg")])
     )
-    triage.zammad_client.update_ticket_group = AsyncMock()
-    # Make perform_triage return an async mock that returns a TriageResult
-    triage.perform_triage = AsyncMock(
-        return_value=TriageResult(
-            user_text="",
-            category=Category(name="Test"),
-            action=Action(name="Keine_Aktion", description="No action", type=ActionTypes.NoAction),
-            reasoning="Test reasoning",
-            confidence=0.95,
+    agent.zammad_client.update_ticket_group = AsyncMock()
+    # Make run_ticket return an async mock that returns a PipelineResult
+    triage_result = TriageResult(
+        user_text="",
+        category=Category(name="Test"),
+        action=Action(name="Keine_Aktion", description="No action", type=ActionTypes.NoAction),
+        reasoning="Test reasoning",
+        confidence=0.95,
+    )
+    agent.run_ticket = AsyncMock(
+        return_value=PipelineResult(
+            triage=triage_result,
+            answer=AnswerResult(response=StaticAnswer(response="answer"), trace_id=None),
         )
     )
-    return triage
+    return agent
 
 
 @pytest.fixture
@@ -165,7 +172,7 @@ def mock_action_service() -> MagicMock:
 
 @pytest.fixture
 def mock_registry(
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_action_service: MagicMock,
 ) -> Callable[[ZammadAISettings], UseCaseRegistry]:
     """Provide a factory for a mock usecase registry with one mocked runtime per configured usecase.
@@ -191,7 +198,7 @@ def mock_registry(
                 runtimes={
                     usecase.name: SimpleNamespace(
                         settings=settings,
-                        triage_service=mock_triage,
+                        agent_service=mock_agent,
                         action_service=mock_action_service,
                     )
                     for usecase in settings.usecases
@@ -205,13 +212,13 @@ def mock_registry(
 @pytest.mark.asyncio
 async def test_event_handler_valid_message(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
     """Verifies that a valid Kafka message causes the triage service to be invoked with the ticket ID from the message.
 
-    Publishes a message to the router's broker configured with a usecase matching the message's request type and asserts that `perform_triage` is called once with `id=3720`.
+    Publishes a message to the router's broker configured with a usecase matching the message's request type and asserts that `run_ticket` is called once with `id=3720`.
     """
     settings = settings_factory()
     router, _ = build_router(settings=settings, registry=mock_registry(settings))
@@ -219,14 +226,14 @@ async def test_event_handler_valid_message(
         message = kafka_message_factory()
         await test_broker.publish(topic=settings.kafka.topic, message=message)
         # Verify the triage was called with the correct ticket ID
-        assert mock_triage.perform_triage.call_count == 1
-        called_ticket = mock_triage.perform_triage.call_args.kwargs.get("ticket")
+        assert mock_agent.run_ticket.call_count == 1
+        called_ticket = mock_agent.run_ticket.call_args.kwargs.get("ticket")
         assert called_ticket is not None and called_ticket.id == 3720
 
 
 @pytest.mark.asyncio
 async def test_event_handler_routes_event_to_matching_usecase(
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_action_service: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
@@ -242,7 +249,7 @@ async def test_event_handler_routes_event_to_matching_usecase(
             ]
         }
     )
-    mock_triage.zammad_client.get_ticket = AsyncMock(
+    mock_agent.zammad_client.get_ticket = AsyncMock(
         return_value=ZammadTicket(id=747, articles=[ZammadArticle(id=1, ticket_id=747, text="msg")])
     )
     router, _ = build_router(settings=settings, registry=mock_registry(settings))
@@ -260,13 +267,13 @@ async def test_event_handler_routes_event_to_matching_usecase(
             },
         )
 
-    mock_triage.perform_triage.assert_called_once()
+    mock_agent.run_ticket.assert_called_once()
 
 
 @pytest.mark.asyncio
 async def test_event_handler_drops_events_for_sole_usecase_without_match_rules(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
     caplog,
@@ -280,12 +287,12 @@ async def test_event_handler_drops_events_for_sole_usecase_without_match_rules(
             await test_broker.publish(topic=settings.kafka.topic, message=kafka_message_factory())
 
     assert "Skipping Kafka event that matched no configured usecase." in caplog.text
-    mock_triage.perform_triage.assert_not_called()
+    mock_agent.run_ticket.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_event_handler_logs_and_acks_unmatched_event_with_skip_policy(
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
     caplog,
@@ -318,12 +325,12 @@ async def test_event_handler_logs_and_acks_unmatched_event_with_skip_policy(
             )
 
     assert "Skipping Kafka event that matched no configured usecase." in caplog.text
-    mock_triage.perform_triage.assert_not_called()
+    mock_agent.run_ticket.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_event_handler_records_single_outcome_for_unmatched_event_with_error_policy(
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
     caplog,
@@ -356,7 +363,7 @@ async def test_event_handler_records_single_outcome_for_unmatched_event_with_err
                 },
             )
 
-    mock_triage.perform_triage.assert_not_called()
+    mock_agent.run_ticket.assert_not_called()
     assert "Dropping Kafka event with an unresolvable usecase." in caplog.text
     assert (
         _get_counter_value(KAFKA_TICKET_OUTCOMES_TOTAL, "zammad_ai_kafka_ticket_outcomes_total", labels) == baseline + 1
@@ -366,7 +373,7 @@ async def test_event_handler_records_single_outcome_for_unmatched_event_with_err
 @pytest.mark.asyncio
 async def test_event_handler_ack_on_already_processed_ticket(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
@@ -375,7 +382,7 @@ async def test_event_handler_ack_on_already_processed_ticket(
     settings.zammad.ai_ticket_group_id = 99
     settings.zammad.ai_ticket_group_name = "AI-Group"
     router, event_handler = build_router(settings=settings, registry=mock_registry(settings))
-    mock_triage.zammad_client.get_ticket = AsyncMock(
+    mock_agent.zammad_client.get_ticket = AsyncMock(
         return_value=ZammadTicket(
             id=3720,
             group_id=99,
@@ -398,14 +405,14 @@ async def test_event_handler_ack_on_already_processed_ticket(
         message = kafka_message_factory()
         await test_broker.publish(topic=settings.kafka.topic, message=message)
 
-    mock_triage.perform_triage.assert_not_called()
-    mock_triage.zammad_client.update_ticket_group.assert_not_called()
+    mock_agent.run_ticket.assert_not_called()
+    mock_agent.zammad_client.update_ticket_group.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_event_handler_processes_already_processed_ticket_when_duplicate_detection_disabled(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
@@ -415,7 +422,7 @@ async def test_event_handler_processes_already_processed_ticket_when_duplicate_d
     settings.zammad.ai_ticket_group_name = "AI-Group"
     settings.zammad.duplicate_detection_enabled = False
     router, _ = build_router(settings=settings, registry=mock_registry(settings))
-    mock_triage.zammad_client.get_ticket = AsyncMock(
+    mock_agent.zammad_client.get_ticket = AsyncMock(
         return_value=ZammadTicket(
             id=3720,
             group_id=99,
@@ -438,12 +445,12 @@ async def test_event_handler_processes_already_processed_ticket_when_duplicate_d
         message = kafka_message_factory()
         await test_broker.publish(topic=settings.kafka.topic, message=message)
 
-    mock_triage.perform_triage.assert_called_once()
+    mock_agent.run_ticket.assert_called_once()
 
 
 @pytest.mark.asyncio
 async def test_event_handler_passes_original_group_context_for_eai_self_move(
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_action_service: MagicMock,
 ) -> None:
     """The EAI flow should preserve the original group when handing off to the action service."""
@@ -473,11 +480,11 @@ async def test_event_handler_passes_original_group_context_for_eai_self_move(
         ],
     )
     moved_ticket = initial_ticket.model_copy(update={"group_id": 99, "group_name": "AI-Group"})
-    mock_triage.zammad_client.get_ticket = AsyncMock(side_effect=[initial_ticket, moved_ticket])
+    mock_agent.zammad_client.get_ticket = AsyncMock(side_effect=[initial_ticket, moved_ticket])
 
     await _process_ticket_event(
         settings=settings,
-        triage_service=mock_triage,
+        agent_service=mock_agent,
         action_service=mock_action_service,
         event=Event.model_validate(
             {
@@ -493,7 +500,7 @@ async def test_event_handler_passes_original_group_context_for_eai_self_move(
         record_processed_event=False,
     )
 
-    mock_triage.zammad_client.update_ticket_group.assert_awaited_once_with(ticket_id=3720, group_id=99)
+    mock_agent.zammad_client.update_ticket_group.assert_awaited_once_with(ticket_id=3720, group_id=99)
     cast(AsyncMock, mock_action_service.execute_action).assert_awaited_once()
     kwargs = cast(dict[str, object], mock_action_service.execute_action.await_args.kwargs)
     assert kwargs["original_group_id"] == 31
@@ -503,7 +510,7 @@ async def test_event_handler_passes_original_group_context_for_eai_self_move(
 @pytest.mark.asyncio
 async def test_event_handler_with_requestType_alias(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
@@ -517,14 +524,14 @@ async def test_event_handler_with_requestType_alias(
         message["requestType"] = "technischer Bürgersupport"
         await test_broker.publish(topic=settings.kafka.topic, message=message)
         # Verify the triage was called with the correct ticket ID
-        assert mock_triage.perform_triage.call_count == 1
-        called_ticket = mock_triage.perform_triage.call_args.kwargs.get("ticket")
+        assert mock_agent.run_ticket.call_count == 1
+        called_ticket = mock_agent.run_ticket.call_args.kwargs.get("ticket")
         assert called_ticket is not None and called_ticket.id == 3720
 
 
 @pytest.mark.asyncio
 async def test_event_handler_invalid_message_format(
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
@@ -539,19 +546,19 @@ async def test_event_handler_invalid_message_format(
         }
         await test_broker.publish(topic=settings.kafka.topic, message=invalid_message)
 
-    mock_triage.perform_triage.assert_not_called()
+    mock_agent.run_ticket.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_event_handler_routes_event_matching_any_match_rule(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
     """Verify the event handler invokes triage when the message matches any of a usecase's match rules.
 
-    Publishes a Kafka message with `anliegenart` set to "general support" while the usecase defines match rules for ["technischer Bürgersupport", "general support"], and asserts `perform_triage` was called with `id=3720`.
+    Publishes a Kafka message with `anliegenart` set to "general support" while the usecase defines match rules for ["technischer Bürgersupport", "general support"], and asserts `run_ticket` was called with `id=3720`.
     """
     settings = settings_factory().model_copy(
         update={
@@ -571,15 +578,15 @@ async def test_event_handler_routes_event_matching_any_match_rule(
         message = kafka_message_factory(anliegenart="general support")
         await test_broker.publish(topic=settings.kafka.topic, message=message)
         # Verify the triage was called with the correct ticket ID
-        assert mock_triage.perform_triage.call_count == 1
-        called_ticket = mock_triage.perform_triage.call_args.kwargs.get("ticket")
+        assert mock_agent.run_ticket.call_count == 1
+        called_ticket = mock_agent.run_ticket.call_args.kwargs.get("ticket")
         assert called_ticket is not None and called_ticket.id == 3720
 
 
 @pytest.mark.asyncio
 async def test_event_handler_counts_processed_main_events(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
@@ -591,14 +598,14 @@ async def test_event_handler_counts_processed_main_events(
     async with TestKafkaBroker(router.broker) as test_broker:
         await test_broker.publish(topic=settings.kafka.topic, message=kafka_message_factory())
 
-    assert mock_triage.perform_triage.call_count == 1
+    assert mock_agent.run_ticket.call_count == 1
     assert _get_counter_value(KAFKA_EVENTS_TOTAL, "zammad_ai_kafka_events_total") == baseline + 1
 
 
 @pytest.mark.asyncio
 async def test_event_handler_does_not_count_unmatched_events(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
@@ -613,14 +620,14 @@ async def test_event_handler_does_not_count_unmatched_events(
             message=kafka_message_factory(anliegenart="anderer Support"),
         )
 
-    mock_triage.perform_triage.assert_not_called()
+    mock_agent.run_ticket.assert_not_called()
     assert _get_counter_value(KAFKA_EVENTS_TOTAL, "zammad_ai_kafka_events_total") == baseline
 
 
 @pytest.mark.asyncio
 async def test_retry_event_handler_does_not_count_main_event_metric(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
@@ -636,14 +643,14 @@ async def test_retry_event_handler_does_not_count_main_event_metric(
             headers={"retry_count": "1"},
         )
 
-    assert mock_triage.perform_triage.call_count == 1
+    assert mock_agent.run_ticket.call_count == 1
     assert _get_counter_value(KAFKA_EVENTS_TOTAL, "zammad_ai_kafka_events_total") == baseline
 
 
 @pytest.mark.asyncio
 async def test_retry_event_handler_processes_ticket_in_ai_group(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_action_service: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
@@ -651,7 +658,7 @@ async def test_retry_event_handler_processes_ticket_in_ai_group(
     """Retry-topic events should not be dropped just because the ticket is already in the AI group."""
     settings = settings_factory()
     router, _ = build_router(settings=settings, registry=mock_registry(settings))
-    mock_triage.zammad_client.get_ticket = AsyncMock(
+    mock_agent.zammad_client.get_ticket = AsyncMock(
         return_value=ZammadTicket(
             id=3720,
             group_id=99,
@@ -670,14 +677,14 @@ async def test_retry_event_handler_processes_ticket_in_ai_group(
             headers={"retry_count": "1"},
         )
 
-    mock_triage.perform_triage.assert_called_once()
+    mock_agent.run_ticket.assert_called_once()
     cast(AsyncMock, mock_action_service.execute_action).assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_retry_event_handler_processes_ticket_with_existing_no_answer_note(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_action_service: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
@@ -687,7 +694,7 @@ async def test_retry_event_handler_processes_ticket_with_existing_no_answer_note
     settings.zammad.ai_ticket_group_id = 99
     settings.zammad.ai_ticket_group_name = "AI-Group"
     router, _ = build_router(settings=settings, registry=mock_registry(settings))
-    mock_triage.zammad_client.get_ticket = AsyncMock(
+    mock_agent.zammad_client.get_ticket = AsyncMock(
         return_value=ZammadTicket(
             id=3720,
             group_id=99,
@@ -713,7 +720,7 @@ async def test_retry_event_handler_processes_ticket_with_existing_no_answer_note
             headers={"retry_count": "1"},
         )
 
-    mock_triage.perform_triage.assert_called_once()
+    mock_agent.run_ticket.assert_called_once()
     cast(AsyncMock, mock_action_service.execute_action).assert_awaited_once()
     kwargs = cast(dict[str, object], mock_action_service.execute_action.await_args.kwargs)
     assert kwargs["allow_no_answer_internal_note"] is True
@@ -722,7 +729,7 @@ async def test_retry_event_handler_processes_ticket_with_existing_no_answer_note
 @pytest.mark.asyncio
 async def test_event_handler_case_sensitive_request_type(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
     caplog,
@@ -736,13 +743,13 @@ async def test_event_handler_case_sensitive_request_type(
             await test_broker.publish(topic=settings.kafka.topic, message=message)
         assert "Skipping Kafka event that matched no configured usecase." in caplog.text
         # Verify triage was NOT called for case mismatch
-        mock_triage.perform_triage.assert_not_called()
+        mock_agent.run_ticket.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_event_handler_ack_on_retryable_typed_error_after_republish(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
     monkeypatch: pytest.MonkeyPatch,
@@ -750,7 +757,7 @@ async def test_event_handler_ack_on_retryable_typed_error_after_republish(
     """Retryable typed triage errors must be republished and then acknowledged."""
     settings = settings_factory()
     router, event_handler = build_router(settings=settings, registry=mock_registry(settings))
-    mock_triage.perform_triage.side_effect = TriageError("retryable triage", retryable=True)
+    mock_agent.run_ticket.side_effect = TriageError("retryable triage", retryable=True)
     publish_mock = AsyncMock()
     fixed_now = 1_000.0
     expected_retry_after = str(int((fixed_now + settings.kafka.retry_delay_seconds) * 1000))
@@ -773,7 +780,7 @@ async def test_event_handler_ack_on_retryable_typed_error_after_republish(
 @pytest.mark.asyncio
 async def test_event_handler_republishes_retryable_error_to_configured_retry_topic(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
     monkeypatch: pytest.MonkeyPatch,
@@ -783,7 +790,7 @@ async def test_event_handler_republishes_retryable_error_to_configured_retry_top
     settings.kafka.retry_topic = "custom-retry-topic"
     settings.kafka.retry_delay_seconds = 30
     router, event_handler = build_router(settings=settings, registry=mock_registry(settings))
-    mock_triage.perform_triage.side_effect = TriageError("retryable triage", retryable=True)
+    mock_agent.run_ticket.side_effect = TriageError("retryable triage", retryable=True)
     publish_mock = AsyncMock()
     fixed_now = 1_000.0
     expected_retry_after = str(int((fixed_now + settings.kafka.retry_delay_seconds) * 1000))
@@ -805,7 +812,7 @@ async def test_event_handler_republishes_retryable_error_to_configured_retry_top
 @pytest.mark.asyncio
 async def test_event_handler_republishes_retryable_payload_error(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
     monkeypatch: pytest.MonkeyPatch,
@@ -813,7 +820,7 @@ async def test_event_handler_republishes_retryable_payload_error(
     """Retryable Kafka payload errors from processing should still go through retry handling."""
     settings = settings_factory()
     router, event_handler = build_router(settings=settings, registry=mock_registry(settings))
-    mock_triage.zammad_client.get_ticket.side_effect = ZammadConnectionError("temporary outage")
+    mock_agent.zammad_client.get_ticket.side_effect = ZammadConnectionError("temporary outage")
     publish_mock = AsyncMock()
     fixed_now = 1_000.0
     expected_retry_after = str(int((fixed_now + settings.kafka.retry_delay_seconds) * 1000))
@@ -830,13 +837,13 @@ async def test_event_handler_republishes_retryable_payload_error(
     assert publish_mock.await_args.kwargs["message"]["ticket"] == "3720"
     assert publish_mock.await_args.kwargs["headers"]["retry_after"] == expected_retry_after
     assert publish_mock.await_args.kwargs["headers"]["retry_count"] == "1"
-    mock_triage.perform_triage.assert_not_called()
+    mock_agent.run_ticket.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_event_handler_stops_retrying_after_max_attempts(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
     monkeypatch: pytest.MonkeyPatch,
@@ -845,7 +852,7 @@ async def test_event_handler_stops_retrying_after_max_attempts(
     settings = settings_factory()
     settings.kafka.max_retry_attempts = 0
     router, event_handler = build_router(settings=settings, registry=mock_registry(settings))
-    mock_triage.perform_triage.side_effect = TriageError("retryable triage", retryable=True)
+    mock_agent.run_ticket.side_effect = TriageError("retryable triage", retryable=True)
 
     publish_mock = AsyncMock()
     monkeypatch.setattr(router.broker, "publish", publish_mock)
@@ -885,7 +892,7 @@ async def test_retry_sleep_chunks_delays_above_poll_interval(
 @pytest.mark.asyncio
 async def test_retry_event_handler_reschedules_long_waits_after_half_retry_window(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
     monkeypatch: pytest.MonkeyPatch,
@@ -927,7 +934,7 @@ async def test_retry_event_handler_reschedules_long_waits_after_half_retry_windo
     assert reschedule_mock.await_args.kwargs["settings"] is settings
     assert reschedule_mock.await_args.kwargs["retry_count"] == 1
     assert reschedule_mock.await_args.kwargs["remaining_delay_seconds"] == pytest.approx(90.0)
-    mock_triage.perform_triage.assert_not_called()
+    mock_agent.run_ticket.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1287,7 +1294,7 @@ async def test_republish_retry_event_carries_session_id(
 @pytest.mark.asyncio
 async def test_event_handler_ack_on_permanent_typed_error(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
@@ -1296,7 +1303,7 @@ async def test_event_handler_ack_on_permanent_typed_error(
     baseline = _get_counter_value(KAFKA_TICKET_OUTCOMES_TOTAL, "zammad_ai_kafka_ticket_outcomes_total", labels)
     settings = settings_factory()
     router, event_handler = build_router(settings=settings, registry=mock_registry(settings))
-    mock_triage.perform_triage.side_effect = TriageError("permanent triage", retryable=False)
+    mock_agent.run_ticket.side_effect = TriageError("permanent triage", retryable=False)
 
     event = Event.model_validate(kafka_message_factory())
     with pytest.raises(AckMessage):
@@ -1310,7 +1317,7 @@ async def test_event_handler_ack_on_permanent_typed_error(
 @pytest.mark.asyncio
 async def test_event_handler_ack_on_invalid_ticket_id(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
@@ -1322,13 +1329,13 @@ async def test_event_handler_ack_on_invalid_ticket_id(
     with pytest.raises(AckMessage):
         await event_handler(event=event)
 
-    mock_triage.perform_triage.assert_not_called()
+    mock_agent.run_ticket.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_event_handler_ack_on_non_finite_raw_ticket_id(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
@@ -1342,13 +1349,13 @@ async def test_event_handler_ack_on_non_finite_raw_ticket_id(
     with pytest.raises(AckMessage):
         await event_handler(event=raw_event)
 
-    mock_triage.perform_triage.assert_not_called()
+    mock_agent.run_ticket.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_event_handler_category_wrong_retries_below_threshold(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
@@ -1357,7 +1364,7 @@ async def test_event_handler_category_wrong_retries_below_threshold(
     assert settings.triage is not None
     settings.triage.category_wrong_retry_confidence_threshold = 0.7
     router, event_handler = build_router(settings=settings, registry=mock_registry(settings))
-    mock_triage.perform_triage.side_effect = TriageCategoryWrongError(
+    mock_agent.run_ticket.side_effect = TriageCategoryWrongError(
         "category mismatch",
         confidence=0.2,
     )
@@ -1370,7 +1377,7 @@ async def test_event_handler_category_wrong_retries_below_threshold(
 @pytest.mark.asyncio
 async def test_event_handler_category_wrong_drops_above_threshold(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
@@ -1379,7 +1386,7 @@ async def test_event_handler_category_wrong_drops_above_threshold(
     assert settings.triage is not None
     settings.triage.category_wrong_retry_confidence_threshold = 0.7
     router, event_handler = build_router(settings=settings, registry=mock_registry(settings))
-    mock_triage.perform_triage.side_effect = TriageCategoryWrongError(
+    mock_agent.run_ticket.side_effect = TriageCategoryWrongError(
         "category mismatch",
         confidence=0.9,
     )
@@ -1392,7 +1399,7 @@ async def test_event_handler_category_wrong_drops_above_threshold(
 @pytest.mark.asyncio
 async def test_retry_event_handler_waits_for_retry_after_before_processing(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
     monkeypatch: pytest.MonkeyPatch,
@@ -1419,14 +1426,14 @@ async def test_retry_event_handler_waits_for_retry_after_before_processing(
     sleep_mock.assert_awaited_once()
     assert sleep_mock.await_args is not None
     assert sleep_mock.await_args.args[0] == pytest.approx(5.0)
-    assert mock_triage.perform_triage.call_count == 1
-    assert mock_triage.perform_triage.call_args.kwargs.get("session_id") == "session-123"
+    assert mock_agent.run_ticket.call_count == 1
+    assert mock_agent.run_ticket.call_args.kwargs.get("session_id") == "session-123"
 
 
 @pytest.mark.asyncio
 async def test_retry_reuses_session_id_from_first_failed_attempt(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
     monkeypatch: pytest.MonkeyPatch,
@@ -1441,7 +1448,7 @@ async def test_retry_reuses_session_id_from_first_failed_attempt(
         if getattr(call.handler._original_call, "__name__", "") == "retry_event_handler"
     )
 
-    mock_triage.perform_triage.side_effect = TriageError("retryable triage", retryable=True)
+    mock_agent.run_ticket.side_effect = TriageError("retryable triage", retryable=True)
     publish_mock = AsyncMock()
     monkeypatch.setattr(router.broker, "publish", publish_mock)
 
@@ -1454,8 +1461,8 @@ async def test_retry_reuses_session_id_from_first_failed_attempt(
     first_session_id = publish_mock.await_args.kwargs["headers"][SESSION_ID_HEADER]
     assert UUID(first_session_id).version == 4
 
-    mock_triage.perform_triage.side_effect = None
-    mock_triage.perform_triage.reset_mock()
+    mock_agent.run_ticket.side_effect = None
+    mock_agent.run_ticket.reset_mock()
     with pytest.raises(AckMessage):
         await retry_handler(
             event=event,
@@ -1465,14 +1472,14 @@ async def test_retry_reuses_session_id_from_first_failed_attempt(
             session_id_header=first_session_id,
         )
 
-    mock_triage.perform_triage.assert_awaited_once()
-    assert mock_triage.perform_triage.call_args.kwargs.get("session_id") == first_session_id
+    mock_agent.run_ticket.assert_awaited_once()
+    assert mock_agent.run_ticket.call_args.kwargs.get("session_id") == first_session_id
 
 
 @pytest.mark.asyncio
 async def test_event_handler_executes_action_when_triage_returns_action(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_action_service: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
@@ -1508,7 +1515,7 @@ def test_router_uses_configured_max_poll_interval(
 @pytest.mark.asyncio
 async def test_retry_event_handler_drops_retry_with_unknown_usecase_header(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
     caplog,
@@ -1532,7 +1539,7 @@ async def test_retry_event_handler_drops_retry_with_unknown_usecase_header(
                 headers={"retry_count": "1", "usecase": "removed-usecase"},
             )
 
-    mock_triage.perform_triage.assert_not_called()
+    mock_agent.run_ticket.assert_not_called()
     assert "no longer configured" in caplog.text
     assert (
         _get_counter_value(KAFKA_TICKET_OUTCOMES_TOTAL, "zammad_ai_kafka_ticket_outcomes_total", labels) == baseline + 1
@@ -1550,7 +1557,7 @@ async def test_retry_event_handler_drops_retry_with_unknown_usecase_header(
 @pytest.mark.asyncio
 async def test_retry_event_handler_drops_retry_with_unresolvable_payload(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
     caplog,
@@ -1569,7 +1576,7 @@ async def test_retry_event_handler_drops_retry_with_unresolvable_payload(
                 headers={"retry_count": "1"},
             )
 
-    mock_triage.perform_triage.assert_not_called()
+    mock_agent.run_ticket.assert_not_called()
     assert "unresolved payload" in caplog.text
     assert (
         _get_counter_value(KAFKA_TICKET_OUTCOMES_TOTAL, "zammad_ai_kafka_ticket_outcomes_total", labels) == baseline + 1
@@ -1579,7 +1586,7 @@ async def test_retry_event_handler_drops_retry_with_unresolvable_payload(
 @pytest.mark.asyncio
 async def test_retry_event_handler_records_single_outcome_for_unmatched_payload_with_error_policy(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
     caplog,
@@ -1604,7 +1611,7 @@ async def test_retry_event_handler_records_single_outcome_for_unmatched_payload_
                 headers={"retry_count": "1"},
             )
 
-    mock_triage.perform_triage.assert_not_called()
+    mock_agent.run_ticket.assert_not_called()
     assert "unresolved payload" in caplog.text
     assert (
         _get_counter_value(KAFKA_TICKET_OUTCOMES_TOTAL, "zammad_ai_kafka_ticket_outcomes_total", dropped_labels)
@@ -1619,7 +1626,7 @@ async def test_retry_event_handler_records_single_outcome_for_unmatched_payload_
 @pytest.mark.asyncio
 async def test_retry_event_handler_resolves_missing_usecase_header_from_payload(
     kafka_message_factory: Callable[..., dict[str, str]],
-    mock_triage: MagicMock,
+    mock_agent: MagicMock,
     mock_registry: Callable[[ZammadAISettings], UseCaseRegistry],
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
@@ -1634,4 +1641,4 @@ async def test_retry_event_handler_resolves_missing_usecase_header_from_payload(
             headers={"retry_count": "1"},
         )
 
-    mock_triage.perform_triage.assert_called_once()
+    mock_agent.run_ticket.assert_called_once()

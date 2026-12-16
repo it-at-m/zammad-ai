@@ -1,12 +1,38 @@
 """Prometheus business metrics shared across Kafka processing flows."""
 
-from prometheus_client import Counter
+from prometheus_client import Counter, Gauge, Histogram
 
 from app.settings.triage import ActionTypes
 
 KAFKA_EVENTS_TOTAL = Counter(
     name="zammad_ai_kafka_events_total",
     documentation="Total main-topic Kafka events that passed filtering and entered processing.",
+)
+
+# Triage run metrics: definitions stay registered for dashboard continuity; the
+# emission moves to the agentic pipeline (see docs/agent-loop-migration.md).
+TRIAGE_RUN_DURATION_SECONDS = Histogram(
+    name="zammad_ai_triage_run_duration_seconds",
+    documentation="Duration of triage runs in seconds.",
+    labelnames=("outcome",),
+)
+
+TRIAGE_RUNS_IN_PROGRESS = Gauge(
+    name="zammad_ai_triage_runs_in_progress",
+    documentation="Number of triage runs currently in progress.",
+)
+
+# Answer run metrics: definitions stay registered for dashboard continuity; the
+# emission moves to the agentic pipeline (see docs/agent-loop-migration.md).
+ANSWER_RUN_DURATION_SECONDS = Histogram(
+    name="zammad_ai_answer_run_duration_seconds",
+    documentation="Duration of answer runs in seconds.",
+    labelnames=("outcome",),
+)
+
+ANSWER_RUNS_IN_PROGRESS = Gauge(
+    name="zammad_ai_answer_runs_in_progress",
+    documentation="Number of answer runs currently in progress.",
 )
 
 KAFKA_TICKET_OUTCOMES_TOTAL = Counter(

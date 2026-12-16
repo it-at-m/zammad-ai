@@ -5,6 +5,7 @@ from logging import Logger
 from time import monotonic
 
 from app.action.service import ActionService
+from app.agent.service import AgentService, PipelineResult
 from app.errors import (
     AckDecision,
     ExceptionDecision,
@@ -15,9 +16,8 @@ from app.errors import (
 from app.metrics import record_polling_cycle, record_polling_ticket_outcome
 from app.models.triage import TriageResult
 from app.models.zammad import ZammadTicket
+from app.settings import ZammadAISettings
 from app.settings.polling import PollingSettings
-from app.settings.settings import ZammadAISettings
-from app.triage.triage import TriageService
 from app.usecases.resolver import UseCaseResolver
 from app.utils.logging import getLogger, usecase_logging
 from app.utils.status import track_activity
@@ -42,7 +42,7 @@ class PollingService:
     def __init__(
         self,
         settings: ZammadAISettings,
-        triage_service: TriageService,
+        agent_service: AgentService,
         action_service: ActionService,
         resolver: UseCaseResolver,
     ) -> None:
@@ -50,7 +50,7 @@ class PollingService:
         if settings.zammad.type == "eai":
             raise PollingConfigurationError("Polling is not supported with the Zammad EAI client.")
         self.settings: ZammadAISettings = settings
-        self.triage_service: TriageService = triage_service
+        self.agent_service: AgentService = agent_service
         self.action_service: ActionService = action_service
         self.resolver = resolver
         self._resolve_group_names: bool = any(
@@ -108,7 +108,7 @@ class PollingService:
     async def _run_cycle(self) -> None:
         """Run a single polling cycle: search, deduplicate, and process matching tickets."""
         async with track_activity():
-            zammad_client = self.triage_service.zammad_client
+            zammad_client = self.agent_service.zammad_client
             if not isinstance(zammad_client, ZammadAPIClient):
                 raise PollingConfigurationError("Polling requires the Zammad API client.")
             collected_ids: list[int] = []
@@ -192,18 +192,17 @@ class PollingService:
     async def _process_ticket(self, ticket_id: int) -> str:
         """Fetch, triage, and execute the action for a single ticket and return its outcome."""
         assert self.settings.triage is not None
-        zammad_client: BaseZammadClient = self.triage_service.zammad_client
+        zammad_client: BaseZammadClient = self.agent_service.zammad_client
         try:
             ticket: ZammadTicket = await zammad_client.get_ticket(id=ticket_id)
             ticket = await self._with_resolved_group_name(ticket, zammad_client)
             resolved_usecase = self.resolver.resolve_ticket(ticket)
             if resolved_usecase is None or resolved_usecase.name != self.settings.usecase.name:
-                self._processed[ticket_id] = monotonic()
                 record_polling_ticket_outcome(
                     category=None,
                     action_type=None,
                     outcome="skipped_unmatched_usecase",
-                    usecase=self.settings.usecase.name,
+                    usecase=resolved_usecase.name if resolved_usecase is not None else None,
                 )
                 return "skipped_unmatched_usecase"
             ensure_ticket_not_already_processed(
@@ -255,8 +254,13 @@ class PollingService:
 
         result: TriageResult | None = None
         try:
-            result = await self.triage_service.perform_triage(ticket=ticket)
-            await self.action_service.execute_action(ticket_id=ticket_id, triage=result)
+            pipeline: PipelineResult = await self.agent_service.run_ticket(ticket=ticket)
+            result = pipeline.triage
+            await self.action_service.execute_action(
+                ticket_id=ticket_id,
+                triage=result,
+                answer_result=pipeline.answer,
+            )
         except Exception as e:
             decision: ExceptionDecision = classify_exception(
                 e,

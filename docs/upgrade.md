@@ -54,6 +54,15 @@ configuration is migrated.
 - **`qdrant.collection_name` and `zammad.knowledge_base_id` must resolve per
   target.** Root-level values act as shared defaults, but every target must
   end up with both values set.
+- **Target overrides are explicit and restricted.** A target may override only
+  `qdrant.collection_name`, `zammad.knowledge_base_id`,
+  `zammad.category_ids`, and `zammad.rss_feed_token`; an explicit target value
+  wins over a root value supplied through environment variables.
+
+### Agent loop
+
+- **`answer.format_*` settings apply to the agent-loop formatting chain.** The
+  former `AnswerService` orchestration has been dissolved.
 
 ### Migration pointers
 

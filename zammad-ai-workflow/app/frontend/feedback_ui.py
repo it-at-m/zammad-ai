@@ -323,7 +323,10 @@ def build_feedback_frontend(
             `settings.feedback.salt`.
     """
     client_factory = langfuse_client_factory or LangfuseClient
-    default_access_key = settings.feedback.salt.get_secret_value() if settings.feedback.salt else None
+    configured_salt = settings.feedback.salt
+    default_access_key = configured_salt.get_secret_value() if configured_salt is not None else None
+    if not default_access_key:
+        default_access_key = None
     default_score_name = settings.feedback.score_name
     score_names = dict(feedback_score_names or {})
     access_keys = dict(feedback_salts or {})

@@ -20,7 +20,7 @@ from app.settings.genai import GenAIProviderSettings
 from app.utils.genai_provider import get_chat_model
 from app.utils.logging import getLogger
 
-from .multiquery_helper import MULTI_QUERY_PROMPT, _build_queries, _search_documents_across_queries
+from .multiquery_helper import MULTI_QUERY_PROMPT, build_queries, search_documents_across_queries
 
 logger: Logger = getLogger("zammad-ai.answer.knowledgebase")
 
@@ -274,7 +274,7 @@ class QdrantKBClient:
         if not isinstance(multi_query_settings, MultiQuerySettings):
             multi_query_settings = MultiQuerySettings()
 
-        queries: list[str] = await _build_queries(query, multi_query_retriever, multi_query_settings)
+        queries: list[str] = await build_queries(query, multi_query_retriever, multi_query_settings)
         if len(queries) == 1:
             return await self.vectorstore.asimilarity_search_with_relevance_scores(
                 query=query,
@@ -283,7 +283,7 @@ class QdrantKBClient:
                 filter=search_filter,
             )
 
-        return await _search_documents_across_queries(
+        return await search_documents_across_queries(
             vectorstore=self.vectorstore,
             retrieval_num_documents=self.qdrant_settings.retrieval_num_documents,
             queries=queries,

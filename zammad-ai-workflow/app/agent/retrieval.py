@@ -1,23 +1,12 @@
-"""LangChain agent wiring for answer generation."""
+"""Retrieval tools for the agentic loop: knowledge base, DLF website, and indexed laws."""
 
 from logging import Logger
-from typing import Any
 
-from langchain.agents import create_agent
-from langchain.agents.structured_output import ToolStrategy
 from langchain.tools import BaseTool, ToolException, ToolRuntime, tool
 from langchain_core.documents import Document
-from pydantic import BaseModel, Field
 
-from app.models.answer import AnswerCandidate, NoAnswerPossible
-from app.settings import GenAIProviderSettings
-from app.settings.answer import LawToolSettings
-from app.utils.genai_provider import get_chat_model
-from app.utils.laws import build_law_tool_name
-from app.utils.logging import getLogger
-
-from .dlf import DLFClient, DLFDocument, DLFError, SearchDLFInput
-from .knowledgebase import (
+from app.answer.dlf import DLFClient, DLFDocument, DLFError, SearchDLFInput
+from app.answer.knowledgebase import (
     KBDocument,
     LawDocument,
     QdrantKBClient,
@@ -25,22 +14,14 @@ from .knowledgebase import (
     RetrieveDocumentsKBOutput,
     SearchQdrantKBInput,
 )
-from .middleware import build_context_trimming_middleware, build_knowledgebase_middleware
+from app.errors import DLFRetryableError
+from app.settings.answer import LawToolSettings
+from app.utils.laws import build_law_tool_name
+from app.utils.logging import getLogger
 
-logger: Logger = getLogger("zammad-ai.answer.agent")
+from .context import AgentContext
 
-
-class AgentContext(BaseModel):
-    """Runtime context passed into the answer agent tools."""
-
-    qdrant_kb_client: QdrantKBClient
-    dlf_client: DLFClient | None
-    knowledgebase_context: str | None = None
-    searched_laws: set[str] = Field(default_factory=set)
-
-    model_config = {
-        "arbitrary_types_allowed": True,  # Allow arbitrary types like QdrantKBClient and DLFClient
-    }
+logger: Logger = getLogger("zammad-ai.agent.retrieval")
 
 
 def _enable_expected_tool_failures(tool: BaseTool) -> BaseTool:
@@ -83,7 +64,7 @@ async def search_dlf(runtime: ToolRuntime[AgentContext], query: str) -> list[DLF
     try:
         dlf_docs: list[DLFDocument] = await dlf_client.retrieve_documents(query=query)
         return dlf_docs
-    except DLFError as e:
+    except (DLFRetryableError, DLFError) as e:
         logger.error("HTTP error while searching DLF", exc_info=True)
         raise ToolException(
             "Failed to search the munich city website. Please try other tools for now. Reason: " + str(e)
@@ -140,6 +121,13 @@ async def search_knowledgebase(
     except QdrantKBError as e:
         logger.error("Error retrieving documents from Qdrant", exc_info=True)
         raise ToolException("Failed to retrieve documents from Knowledge Base") from e
+
+
+# The module-level retrieval tools are always used inside an agent loop, so they are
+# exported with expected failures (retrieval errors) surfaced to the agent instead of
+# aborting the run.
+search_dlf = _enable_expected_tool_failures(search_dlf)
+search_knowledgebase = _enable_expected_tool_failures(search_knowledgebase)
 
 
 def build_law_tool(law: LawToolSettings) -> BaseTool:
@@ -210,59 +198,3 @@ def build_law_tool(law: LawToolSettings) -> BaseTool:
             raise ToolException(f"Failed to retrieve documents from {law_name}") from e
 
     return _enable_expected_tool_failures(search_law)
-
-
-def build_agent(
-    genai_settings: GenAIProviderSettings,
-    agent_prompt: str,
-    dlf_enabled: bool = True,
-    laws: list[LawToolSettings] | None = None,
-) -> Any:
-    """Constructs a LangChain agent configured for Zammad AI Answer using the provided model settings, system prompt, and tools.
-
-    Parameters:
-        genai_settings (GenAIProviderSettings): Model and generation parameters used to create the chat model.
-        agent_prompt (str): Agent prompt supplied to the agent.
-        dlf_enabled (bool): If True, include the DLF website search tool in the agent's toolset.
-        laws (list[LawToolSettings] | None): Indexed laws to expose as dedicated retrieval tools.
-
-    Returns:
-        CompiledStateGraph[AgentState[StructuredAgentResponse], AgentContext, AgentState, AgentState[StructuredAgentResponse]]:
-            A compiled agent configured with the selected provider's chat model, the supplied system prompt, the knowledge-base search tool (and optionally the DLF tool), producing StructuredAgentResponse outputs and using AgentContext for runtime clients.
-    """
-    # Build the chat model via provider factory. Provider-specific
-    chat_model = get_chat_model(genai_settings, "answer")
-
-    # Configure the tools
-    available_tools: list[BaseTool] = [
-        _enable_expected_tool_failures(search_knowledgebase),
-    ]
-    if dlf_enabled:
-        available_tools.append(_enable_expected_tool_failures(search_dlf))
-    for law in laws or []:
-        available_tools.append(build_law_tool(law))
-    law_ids_by_tool_name = {build_law_tool_name(law.id): law.id for law in laws or []}
-
-    # Create the agent via the factory method
-    agent: Any = create_agent(
-        model=chat_model,
-        system_prompt=agent_prompt,
-        tools=available_tools,
-        response_format=ToolStrategy(
-            schema=AnswerCandidate | NoAnswerPossible,
-            tool_message_content="Response candidate has been generated!",
-        ),
-        context_schema=AgentContext,
-        middleware=[
-            build_knowledgebase_middleware(chat_model),
-            build_context_trimming_middleware(
-                context_window_tokens=genai_settings.context_window_tokens,
-                reserved_output_tokens=genai_settings.max_tokens,
-                overhead_tokens=genai_settings.context_overhead_tokens,
-                chars_per_token=genai_settings.chars_per_token,
-                law_ids_by_tool_name=law_ids_by_tool_name,
-            ),
-        ],
-    )
-
-    return agent

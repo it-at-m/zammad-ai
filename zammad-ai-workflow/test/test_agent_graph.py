@@ -120,7 +120,7 @@ def make_kb_builder(calls: list[int], context_text: str = "KB CONTEXT") -> Any:
     return kb_context_builder
 
 
-def build_loop(model: Any, tools: list[Any], *, max_turns: int = 10) -> Any:
+def build_loop(model: Any, tools: list[Any], *, max_turns: int = 10, include_knowledgebase: bool = True) -> Any:
     """Build the loop subgraph wired to the scripted model and the given tools."""
     return build_agent_loop(
         model=model,
@@ -133,6 +133,7 @@ def build_loop(model: Any, tools: list[Any], *, max_turns: int = 10) -> Any:
         chars_per_token=3.0,
         law_ids_by_tool_name=None,
         max_agent_turns=max_turns,
+        include_knowledgebase=include_knowledgebase,
     )
 
 
@@ -207,7 +208,9 @@ async def test_graph_happy_path_ai_answer_formats_and_publishes() -> None:
     )
     context = make_context()
 
-    await graph.ainvoke({"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context)
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context
+    )
 
     stored = context.submitted_answer
     assert isinstance(stored, AnswerCandidate)
@@ -222,6 +225,11 @@ async def test_graph_happy_path_ai_answer_formats_and_publishes() -> None:
     assert context.knowledgebase_context == "KB CONTEXT"
     assert context.agent_turns == 2
     assert model.calls == [1, 2]
+    assert result["input_guardrails"] == "passed"
+    assert result["kb_seed"] == "KB CONTEXT"
+    assert result["judge_outcome"] == "judgment passed"
+    assert result["formatted_answer"] == f"AI DISCLAIMER\n\nFORMATTED: {VALID_RESPONSE}"
+    assert result["response_guardrails"] == "passed"
 
 
 @pytest.mark.asyncio
@@ -239,7 +247,9 @@ async def test_graph_no_action_synthesizes_no_answer_deterministically() -> None
     )
     context = make_context()
 
-    await graph.ainvoke({"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context)
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context
+    )
 
     stored = context.submitted_answer
     assert isinstance(stored, NoAnswerPossible)
@@ -250,6 +260,9 @@ async def test_graph_no_action_synthesizes_no_answer_deterministically() -> None
     assert guardrails.response_calls == []
     assert model.calls == [1]
     assert context.agent_turns == 1
+    assert result["judge_outcome"].startswith("resolved NoAction action")
+    assert result["formatted_answer"] == "skipped: payload is NoAnswerPossible, not an AnswerCandidate"
+    assert result["response_guardrails"] == "skipped: payload is NoAnswerPossible, not an AnswerCandidate"
 
 
 @pytest.mark.asyncio
@@ -366,6 +379,7 @@ async def test_graph_judge_failure_repairs_with_full_history() -> None:
     assert stored.response == f"FORMATTED: {second_response}"
     assert stored.auto_publish is True
     assert result["repairs_used"] == 1
+    assert result["judge_outcome"] == "judgment passed"
     repair_messages = [
         message
         for message in result["messages"]
@@ -415,7 +429,9 @@ async def test_graph_judge_exhaustion_disables_auto_publish() -> None:
     )
     context = make_context()
 
-    await graph.ainvoke({"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context)
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context
+    )
 
     stored = context.submitted_answer
     assert isinstance(stored, AnswerCandidate)
@@ -424,6 +440,7 @@ async def test_graph_judge_exhaustion_disables_auto_publish() -> None:
     assert len(judge.calls) == 2
     assert len(format_calls) == 1
     assert len(guardrails.response_calls) == 1
+    assert result["judge_outcome"] == "judgment failed; 1 repairs exhausted; auto-publish disabled"
 
 
 @pytest.mark.asyncio
@@ -523,7 +540,9 @@ async def test_graph_turn_budget_exhaustion_maps_to_no_answer() -> None:
     )
     context = make_context()
 
-    await graph.ainvoke({"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context)
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context
+    )
 
     stored = context.submitted_answer
     assert isinstance(stored, NoAnswerPossible)
@@ -533,6 +552,7 @@ async def test_graph_turn_budget_exhaustion_maps_to_no_answer() -> None:
     assert context.agent_turns == 2
     assert judge.calls == []
     assert format_calls == []
+    assert result["judge_outcome"].startswith("no submission; No answer was generated because the agent turn budget")
 
 
 @pytest.mark.asyncio
@@ -570,6 +590,24 @@ async def test_graph_missing_submission_gets_distinct_reasoning() -> None:
 
 
 @pytest.mark.asyncio
+async def test_graph_missing_routing_on_first_turn_returns_no_answer() -> None:
+    """A first model turn without tools uses the missing-routing no-answer fallback."""
+    model = ScriptedChatModel(messages=iter([AIMessage(content="I cannot route this request.")]))
+    guardrails = FakeGuardrails(input_results=[True])
+    kb_calls: list[int] = []
+    format_calls: list[AnswerCandidate] = []
+    graph = build_graph(build_loop(model, build_submit_tools()), guardrails, FakeJudge([]), kb_calls, format_calls)
+    context = make_context()
+
+    await graph.ainvoke({"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context)
+
+    assert isinstance(context.submitted_answer, NoAnswerPossible)
+    assert "without resolving a category and action" in context.submitted_answer.reasoning
+    assert len(context.submitted_answer.reasoning) >= 100
+    assert model.calls == [1]
+
+
+@pytest.mark.asyncio
 async def test_graph_triage_mode_hides_retrieval_and_answer_tools() -> None:
     """The triage graph seeds the KB, routes with route_request only, and finishes via submit_triage."""
     handler = FakeGenAIHandler([categorization("Ausweis")])
@@ -585,10 +623,8 @@ async def test_graph_triage_mode_hides_retrieval_and_answer_tools() -> None:
     guardrails = FakeGuardrails(input_results=[True])
     kb_calls: list[int] = []
     graph = build_triage_graph(
-        loop=build_loop(model, [route_tool, submit_triage]),
+        loop=build_loop(model, [route_tool, submit_triage], include_knowledgebase=False),
         guardrail_service=guardrails,
-        kb_context_builder=make_kb_builder(kb_calls),
-        query_model=model,
     )
     context = make_context()
 
@@ -597,7 +633,7 @@ async def test_graph_triage_mode_hides_retrieval_and_answer_tools() -> None:
     assert context.submitted_triage is True
     assert context.submitted_triage_note == "ok"
     assert context.category is not None and context.category.name == "Ausweis"
-    assert kb_calls == [1]
+    assert kb_calls == []
     assert "route_request" in model.bound_tools
     assert "submit_triage" in model.bound_tools
     assert "search_knowledgebase" not in model.bound_tools

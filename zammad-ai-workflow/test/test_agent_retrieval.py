@@ -1,44 +1,13 @@
-"""Tests for answer agent wiring."""
+"""Tests for the agentic loop's retrieval tools."""
 
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.documents import Document
 
-from app.answer.agent import build_agent, search_knowledgebase
+from app.agent.retrieval import search_knowledgebase
 from app.answer.knowledgebase import KBDocument
-from app.settings.answer import LawToolSettings
-from app.settings.genai import GenAIOpenAISettings
-
-
-def test_build_agent_enables_expected_tool_failures(monkeypatch) -> None:
-    """Answer tools should surface expected failures back to the agent."""
-    captured: dict[str, Any] = {}
-    sentinel = object()
-
-    def fake_create_agent(**kwargs: Any) -> object:
-        captured.update(kwargs)
-        return sentinel
-
-    monkeypatch.setattr("app.answer.agent.create_agent", fake_create_agent)
-    monkeypatch.setattr("app.answer.agent.get_chat_model", lambda *_args, **_kwargs: object())
-    monkeypatch.setattr(
-        "app.answer.agent.build_knowledgebase_middleware",
-        lambda *_args, **_kwargs: object(),
-    )
-
-    result = build_agent(
-        genai_settings=GenAIOpenAISettings(),
-        agent_prompt="system prompt",
-        dlf_enabled=True,
-        laws=[LawToolSettings(id="fev", name="Fahrerlaubnis-Verordnung")],
-    )
-
-    assert result is sentinel
-    tools = captured["tools"]
-    assert [tool.handle_tool_error for tool in tools] == [True, True, True]
 
 
 @pytest.mark.asyncio

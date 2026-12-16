@@ -10,16 +10,41 @@ from starlette.routing import get_route_path
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from structlog.contextvars import clear_contextvars
 
+from app.models.answer import AnswerCandidate, NoAnswerPossible, StaticAnswer
+from app.models.api_v1 import AnswerOutput
 from app.preparser.service import PreparserService
-from app.settings.settings import ZammadAISettings, get_settings
+from app.settings import ZammadAISettings, get_settings
 from app.usecases.registry import UseCaseRegistry
 from app.utils.logging import bind_usecase, getLogger
 
 settings: ZammadAISettings = get_settings()
 logger = getLogger("zammad-ai.api.v1.utils")
 
-USECASE_API_PATHS = frozenset({"/api/v1/triage", "/api/v1/answer"})
+USECASE_API_PATHS = frozenset({"/api/v1/triage", "/api/v1/answer", "/api/v1/ticket"})
 USECASE_BODY_METHODS = frozenset({"POST"})
+
+
+def answer_payload_to_output(response: AnswerCandidate | StaticAnswer | NoAnswerPossible) -> AnswerOutput:
+    """Map a finished answer payload to the API output model.
+
+    Mirrors the legacy mapping: `NoAnswerPossible` returns its reasoning,
+    `StaticAnswer` returns the configured text, and an `AnswerCandidate` returns
+    its stripped response with a fallback text when the response is empty.
+
+    Parameters:
+        response (AnswerCandidate | StaticAnswer | NoAnswerPossible): The finished answer payload.
+
+    Returns:
+        AnswerOutput: The API output for the payload.
+    """
+    if isinstance(response, NoAnswerPossible):
+        return AnswerOutput(response=response.reasoning, documents=[], auto_publish=False)
+    if isinstance(response, StaticAnswer):
+        return AnswerOutput(response=response.response, documents=[], auto_publish=False)
+    response_text = response.response.strip()
+    if response_text == "":
+        response_text = "No answer generated based on the provided input and current configuration."
+    return AnswerOutput(response=response_text, documents=response.documents, auto_publish=response.auto_publish)
 
 
 def check_api_key(provided_key: str | HTTPAuthorizationCredentials | None) -> bool:

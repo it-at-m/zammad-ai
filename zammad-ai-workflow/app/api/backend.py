@@ -23,6 +23,7 @@ from app.utils.logging import getLogger
 from app.utils.status import set_status, track_activity
 
 from .v1.answer import answer_router
+from .v1.ticket import ticket_router
 from .v1.triage import triage_router
 from .v1.utils import UsecaseLoggingMiddleware
 
@@ -121,7 +122,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             app.state.polling_services = [
                 PollingService(
                     settings=runtime.settings,
-                    triage_service=runtime.triage_service,
+                    agent_service=runtime.agent_service,
                     action_service=runtime.action_service,
                     resolver=app.state.usecase_registry.resolver,
                 )
@@ -276,6 +277,11 @@ def create_backend() -> FastAPI:
         prefix="/api/v1",
     )
 
+    backend.include_router(
+        router=ticket_router,
+        prefix="/api/v1",
+    )
+
     @backend.get("/api/v1/prompt_versions", tags=["status"])
     async def get_prompt_versions(request: Request) -> dict[str, object]:
         """Return the versions of all loaded prompts.
@@ -289,16 +295,8 @@ def create_backend() -> FastAPI:
         runtimes = request.app.state.usecase_registry.runtimes
         if len(runtimes) == 1:
             runtime = next(iter(runtimes.values()))
-            prompts = runtime.triage_service.get_prompt_versions()
-            prompts.update(runtime.answer_service.get_prompt_versions())
-            return prompts
-        return {
-            name: {
-                **runtime.triage_service.get_prompt_versions(),
-                **runtime.answer_service.get_prompt_versions(),
-            }
-            for name, runtime in runtimes.items()
-        }  # type: ignore[return-value]
+            return runtime.agent_service.get_prompt_versions()
+        return {name: runtime.agent_service.get_prompt_versions() for name, runtime in runtimes.items()}
 
     @backend.get("/api/v1/usecases", tags=["status"])
     async def get_usecases() -> list[dict[str, str]]:

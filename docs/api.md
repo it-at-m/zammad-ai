@@ -26,7 +26,7 @@ Response:
 
 ### `GET /prompt_versions`
 
-Returns the loaded prompt versions from triage and answer services.
+Returns the loaded prompt versions from the agentic pipeline (routing, agent, format, and judge prompts).
 
 ### `POST /triage`
 

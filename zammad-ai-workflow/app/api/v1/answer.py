@@ -3,15 +3,14 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from app.action.service import ActionService
+from app.agent.service import AgentService
 from app.errors import AppError
-from app.models.answer import AnswerCandidate, NoAnswerPossible, StaticAnswer
 from app.models.api_v1 import AnswerInput, AnswerOutput
 from app.settings import ZammadAISettings, get_settings
 from app.utils.logging import getLogger
 
 from .errors import app_error_to_http, unexpected_error_to_http
-from .utils import check_api_key, get_preparsed_text
+from .utils import answer_payload_to_output, check_api_key, get_preparsed_text
 
 logger = getLogger("zammad-ai.api.v1.answer")
 settings: ZammadAISettings = get_settings()
@@ -19,17 +18,17 @@ settings: ZammadAISettings = get_settings()
 header_scheme = HTTPBearer(auto_error=False)
 
 
-def action_dependency(request: Request) -> ActionService:
-    """Retrieve the default ActionService instance from the usecase registry.
+def agent_dependency(request: Request) -> AgentService:
+    """Retrieve the default AgentService instance from the usecase registry.
 
     Parameters:
         request (Request): FastAPI request whose application state contains the usecase registry.
 
     Returns:
-        ActionService: The ActionService of the first configured usecase runtime.
+        AgentService: The AgentService of the first configured usecase runtime.
     """
     registry = request.app.state.usecase_registry
-    return next(iter(registry.runtimes.values())).action_service
+    return next(iter(registry.runtimes.values())).agent_service
 
 
 answer_router = APIRouter(
@@ -42,7 +41,7 @@ answer_router = APIRouter(
 async def answer(
     input: AnswerInput,
     request: Request,
-    service: ActionService = Depends(action_dependency),
+    service: AgentService = Depends(agent_dependency),
     credentials: HTTPAuthorizationCredentials | None = Depends(header_scheme),
 ) -> AnswerOutput:
     """Process an answer request and produce the agent's response based on the provided input.
@@ -61,7 +60,7 @@ async def answer(
     if input.usecase:
         try:
             runtime = registry.get(input.usecase)
-            service = runtime.action_service
+            service = runtime.agent_service
         except KeyError as e:
             raise HTTPException(status_code=422, detail="Unknown usecase") from e
     elif len(registry.runtimes) > 1:
@@ -73,37 +72,16 @@ async def answer(
         # Preparse input text via the selected runtime's preparser when available
         user_text = get_preparsed_text(request, input.text, preparser_service=runtime.preparser_service)
 
-        answer_result = await service.get_answer(
-            ticket_id=input.ticket_id,
-            category_name=input.category,
-            action_name=input.action,
-            user_text=user_text,
+        # Run the agentic loop in answer mode with the pre-resolved category and action
+        # (replacing the GenAI parts of ActionService.get_answer).
+        answer_result = await service.run_answer(
+            category=input.category,
+            action=input.action,
+            text=user_text,
             session_id=input.session_id,
+            ticket_id=input.ticket_id,
         )
-        response: AnswerCandidate | StaticAnswer | NoAnswerPossible = answer_result.response
-        if isinstance(response, NoAnswerPossible):
-            return AnswerOutput(
-                response=response.reasoning,
-                documents=[],
-                auto_publish=False,
-            )
-
-        if isinstance(response, StaticAnswer):
-            return AnswerOutput(
-                response=response.response,
-                documents=[],
-                auto_publish=False,
-            )
-
-        response_text = response.response.strip()
-        if response_text == "":
-            response_text = "No answer generated based on the provided input and current configuration."
-
-        return AnswerOutput(
-            response=response_text,
-            documents=response.documents,
-            auto_publish=response.auto_publish,
-        )
+        return answer_payload_to_output(answer_result.response)
     except AppError as e:
         logger.warning(f"Answer request failed with application error type {type(e).__name__}.", exc_info=True)
         raise app_error_to_http(e) from e

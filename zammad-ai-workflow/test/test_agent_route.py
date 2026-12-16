@@ -15,12 +15,17 @@ import app.agent.routing as routing_module
 from app.agent.context import AgentContext
 from app.agent.middleware import build_loop_exit_middleware, build_submit_gate_middleware
 from app.agent.prompts import RoutingPrompts
-from app.agent.routing import ROUTE_TOOL_NAME, ROUTING_SKIPPED_AFTER_SUBMIT, build_route_tool
+from app.agent.routing import (
+    ROUTE_TOOL_NAME,
+    ROUTING_SKIPPED_AFTER_SUBMIT,
+    RuleActionResolver,
+    build_route_tool,
+)
 from app.agent.tools import build_submit_tools
 from app.errors import GenAITimeoutError, TriageCategoryWrongError, TriageError
 from app.models.answer import AnswerCandidate
-from app.models.triage import CategorizationResult
-from app.settings.triage import Action, ActionTypes, Category
+from app.models.triage import CategorizationResult, DaysSinceRequestResponse, ProcessingIdResponse
+from app.settings.triage import Action, ActionRule, ActionTypes, Category, Condition
 
 VALID_RESPONSE = "x" * 200
 VALID_SUBJECT = "x" * 50
@@ -535,3 +540,115 @@ async def test_loop_concurrent_submit_and_route_keeps_routing_stable(monkeypatch
     stored_categories = [event.split(":", 1)[1] for event in events if event.startswith("route_store:")]
     assert context.category is not None and context.category.name == stored_categories[-1]
     assert len(handler.calls) == len(stored_categories)
+
+
+class FakeExtractionHandler:
+    """Fake extraction sub-calls recording invocations with scripted responses."""
+
+    def __init__(
+        self,
+        *,
+        days_since_request: int | None = None,
+        processing_id: str | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        """Initialize the fake with scripted extraction responses or a scripted failure."""
+        self.days_since_request = days_since_request
+        self.processing_id = processing_id
+        self.error = error
+        self.days_calls = 0
+        self.processing_calls = 0
+
+    async def extract_days_since_request(
+        self, *, message: str, today: str, session_id: str | None = None
+    ) -> DaysSinceRequestResponse:
+        """Record the invocation and return the scripted response or raise."""
+        del message, today, session_id
+        self.days_calls += 1
+        if self.error is not None:
+            raise self.error
+        return DaysSinceRequestResponse(days_since_request=self.days_since_request, reason="because")
+
+    async def extract_processing_id(self, *, message: str, session_id: str | None = None) -> ProcessingIdResponse:
+        """Record the invocation and return the scripted response or raise."""
+        del message, session_id
+        self.processing_calls += 1
+        if self.error is not None:
+            raise self.error
+        return ProcessingIdResponse(processing_id=self.processing_id or "PID-1")
+
+
+def make_resolver(handler: FakeExtractionHandler, rules: list[ActionRule]) -> RuleActionResolver:
+    """Build the production rule resolver wired to the given fake handler."""
+    return RuleActionResolver(
+        handler=handler,
+        action_rules=rules,
+        no_category_name=NO_CATEGORY.name,
+        no_action_name=NO_ACTION.name,
+    )
+
+
+@pytest.mark.asyncio
+async def test_rule_action_resolver_returns_rule_action_without_extraction() -> None:
+    """A matching rule without conditions resolves its action without extraction calls."""
+    handler = FakeExtractionHandler()
+    resolver = make_resolver(handler, [ActionRule(category_name="Ausweis", action_name="AI Answer")])
+
+    action_name = await resolver.resolve_action(categorization("Ausweis"), USER_TEXT, SESSION_ID)
+
+    assert action_name == "AI Answer"
+    assert handler.days_calls == 0
+    assert handler.processing_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_rule_action_resolver_falls_back_for_missing_and_no_category() -> None:
+    """A missing category and the no-category both resolve to the fallback action."""
+    handler = FakeExtractionHandler()
+    resolver = make_resolver(handler, [ActionRule(category_name="Ausweis", action_name="AI Answer")])
+
+    assert await resolver.resolve_action(categorization(None), USER_TEXT, SESSION_ID) == NO_ACTION.name
+    assert await resolver.resolve_action(categorization(NO_CATEGORY.name), USER_TEXT, SESSION_ID) == NO_ACTION.name
+    assert handler.days_calls == 0
+    assert handler.processing_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_rule_action_resolver_evaluates_conditions_with_cached_extraction() -> None:
+    """Ordered conditions are evaluated with the extraction result fetched at most once."""
+    handler = FakeExtractionHandler(days_since_request=5)
+    rules = [
+        ActionRule(
+            category_name="Ausweis",
+            action_name="AI Answer",
+            conditions=[
+                Condition(priority=1, field="days_since_request", operator="greater", value=10, action_name="Escalate"),
+                Condition(priority=2, field="days_since_request", operator="less", value=10, action_name="Remind"),
+            ],
+        )
+    ]
+    resolver = make_resolver(handler, rules)
+
+    action_name = await resolver.resolve_action(categorization("Ausweis"), USER_TEXT, SESSION_ID)
+
+    assert action_name == "Remind"
+    assert handler.days_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_rule_action_resolver_propagates_extraction_errors() -> None:
+    """Extraction sub-call errors propagate unchanged; the route tool wraps them."""
+    handler = FakeExtractionHandler(error=GenAITimeoutError("timeout"))
+    rules = [
+        ActionRule(
+            category_name="Ausweis",
+            action_name="AI Answer",
+            conditions=[
+                Condition(priority=1, field="days_since_request", operator="greater", value=3, action_name="Escalate")
+            ],
+        )
+    ]
+    resolver = make_resolver(handler, rules)
+
+    with pytest.raises(GenAITimeoutError):
+        await resolver.resolve_action(categorization("Ausweis"), USER_TEXT, SESSION_ID)

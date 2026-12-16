@@ -20,7 +20,7 @@ from app.utils.logging import getLogger
 
 logger: Logger = getLogger("zammad-ai.genai_provider")
 
-ChatRole = Literal["triage", "answer", "judge"]
+ChatRole = Literal["triage", "answer", "judge", "format"]
 
 
 class CleanReasoningChatOpenAI(ChatOpenAI):
@@ -66,6 +66,20 @@ def _openai_role_config(
             model: str = genai_settings.judge_model or genai_settings.chat_model
             temp: float = genai_settings.judge_temperature
             reasoning: OpenAiEffortType | None = genai_settings.judge_reasoning_effort
+        case "format":
+            model: str = genai_settings.format_model or genai_settings.answer_model or genai_settings.chat_model
+            temp: float = (
+                genai_settings.format_temperature
+                if genai_settings.format_temperature is not None
+                else genai_settings.answer_temperature
+            )
+            # The format chain only reformats the drafted answer; an unset effort
+            # inherits the answer configuration to keep the legacy behavior.
+            reasoning: OpenAiEffortType | None = (
+                genai_settings.format_reasoning_effort
+                if genai_settings.format_reasoning_effort is not None
+                else genai_settings.answer_reasoning_effort
+            )
         case _:
             raise ValueError(f"Unsupported GenAI role: {role}")
 
@@ -92,6 +106,25 @@ def _anthropic_role_config(
             temp: float = genai_settings.judge_temperature
             thinking: ThinkingConfig | None = genai_settings.judge_thinking
             effort: AnthropicEffortType | None = genai_settings.judge_effort
+        case "format":
+            model: str = genai_settings.format_model or genai_settings.answer_model or genai_settings.chat_model
+            temp: float = (
+                genai_settings.format_temperature
+                if genai_settings.format_temperature is not None
+                else genai_settings.answer_temperature
+            )
+            # The format chain only reformats the drafted answer; unset thinking and
+            # effort inherit the answer configuration to keep the legacy behavior.
+            thinking: ThinkingConfig | None = (
+                genai_settings.format_thinking
+                if genai_settings.format_thinking is not None
+                else genai_settings.answer_thinking
+            )
+            effort: AnthropicEffortType | None = (
+                genai_settings.format_effort
+                if genai_settings.format_effort is not None
+                else genai_settings.answer_effort
+            )
         case _:
             raise ValueError(f"Unsupported GenAI role: {role}")
 

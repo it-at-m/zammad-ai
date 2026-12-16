@@ -98,9 +98,12 @@ async def process_ticket(
     api_key: dict[str, str],
     usecase: str | None = None,
 ) -> FrontendResult:
-    """Process ticket text through triage and, if the triage action indicates, request an AI-generated answer.
+    """Process ticket text through the combined ticket endpoint (triage and answer in one run).
 
-    Sends the ticket text to the triage endpoint and extracts category, action, reasoning, and confidence. If the triage action is "AI_Answer" or "ai_response", requests an answer and any supporting documents from the answer endpoint and formats them for the frontend.
+    Sends the ticket text to the ticket endpoint, which runs the full agentic
+    pipeline once (routing, retrieval, judging, formatting), and extracts the
+    triage outcome (category, action, reasoning, confidence) plus the final
+    answer and its supporting documents.
 
     Parameters:
         api_base_url (str): Base URL of the backend API (e.g., "http://localhost:8080").
@@ -117,82 +120,50 @@ async def process_ticket(
             - answer_documents (str): Formatted supporting documents joined by newlines, or empty string.
 
     Raises:
-        gr.Error: If the input text is empty or triage encounters a connection, timeout, HTTP, or other fatal error.
+        gr.Error: If the input text is empty or the pipeline encounters a connection, timeout, HTTP, or other fatal error.
     """
     if not text.strip():
         raise gr.Error("Keine Eingabe")
 
-    triage_url = f"{api_base_url}/api/v1/triage"
-    answer_url = f"{api_base_url}/api/v1/answer"
+    ticket_url = f"{api_base_url}/api/v1/ticket"
 
     with usecase_logging(usecase):
         async with httpx.AsyncClient(timeout=timeout_seconds) as client:
             try:
-                triage_payload: dict[str, Any] = {"text": text}
+                ticket_payload: dict[str, Any] = {"text": text}
                 if usecase:
-                    triage_payload["usecase"] = usecase
-                triage_data = await _request_json(
-                    client=client, url=triage_url, payload=triage_payload, headers=api_key
+                    ticket_payload["usecase"] = usecase
+                ticket_data = await _request_json(
+                    client=client, url=ticket_url, payload=ticket_payload, headers=api_key
                 )
             except httpx.ConnectError:
                 raise gr.Error(f"Verbindungsfehler: Backend läuft nicht auf {api_base_url}")
             except httpx.TimeoutException:
-                raise gr.Error("Timeout: Triage dauert zu lange")
+                raise gr.Error("Timeout: Verarbeitung dauert zu lange")
             except httpx.HTTPStatusError as e:
                 raise gr.Error(f"HTTP-Fehler {e.response.status_code}: {e.response.text}")
             except Exception as e:
                 logger.error(
-                    "Failed to process triage request.", exc_info=True, extra={"exception_type": type(e).__name__}
+                    "Failed to process ticket request.", exc_info=True, extra={"exception_type": type(e).__name__}
                 )
-                raise gr.Error("Fehler bei Triage")
+                raise gr.Error("Fehler bei der Verarbeitung")
 
-            triage_result = triage_data.get("triage", {})
-            session_id = triage_data.get("session_id")
+    triage_result = ticket_data.get("triage", {})
+    category = triage_result.get("category", {}).get("name", "Unbekannt")
+    action = str(triage_result.get("action", {}).get("name", "Unbekannt"))
+    reasoning = triage_result.get("reasoning", "")
+    try:
+        confidence = float(triage_result.get("confidence", 0.0))
+    except TypeError, ValueError:
+        confidence = 0.0
 
-            category = triage_result.get("category", {}).get("name", "Unbekannt")
-            action = str(triage_result.get("action", {}).get("name", "Unbekannt"))
-            reasoning = triage_result.get("reasoning", "")
-            try:
-                confidence = float(triage_result.get("confidence", 0.0))
-            except TypeError, ValueError:
-                confidence = 0.0
-
-            answer = "No answer generated."
-            answer_documents = "No supporting documents."
-
-            try:
-                answer_data = await _request_json(
-                    client=client,
-                    url=answer_url,
-                    payload={
-                        "text": text,
-                        "category": category,
-                        "session_id": session_id,
-                        "action": action,
-                        **({"usecase": usecase} if usecase else {}),
-                    },
-                    headers=api_key,
-                )
-                answer = str(answer_data.get("response", ""))
-                answer = answer.replace("<br>", "\n").strip() if answer else "Keine Antwort generiert."
-                documents = answer_data.get("documents", [])
-                if isinstance(documents, list):
-                    answer_documents = _format_documents(documents=documents)
-            except httpx.ConnectError:
-                gr.Warning(f"Verbindungsfehler bei Answer: Backend läuft nicht auf {api_base_url}")
-                answer = "Fehler bei Answer-Generierung"
-            except httpx.TimeoutException:
-                gr.Warning("Timeout: Answer-Generierung dauert zu lange")
-                answer = "Fehler bei Answer-Generierung"
-            except httpx.HTTPStatusError as e:
-                gr.Warning(f"HTTP-Fehler {e.response.status_code}: {e.response.text}")
-                answer = "Fehler bei Answer-Generierung"
-            except Exception as e:
-                logger.error(
-                    "Failed to process answer request.", exc_info=True, extra={"exception_type": type(e).__name__}
-                )
-                gr.Warning("Fehler bei Answer-Generierung")
-                answer = "Fehler bei Answer-Generierung"
+    answer = str(ticket_data.get("response", ""))
+    answer = answer.replace("<br>", "\n").strip() if answer else "Keine Antwort generiert."
+    documents = ticket_data.get("documents", [])
+    if isinstance(documents, list):
+        answer_documents = _format_documents(documents=documents)
+    else:
+        answer_documents = "No supporting documents."
 
     confidence_str = f"{confidence * 100:.1f}%"
     return category, action, reasoning, confidence_str, answer, answer_documents

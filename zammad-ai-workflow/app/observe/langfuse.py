@@ -4,6 +4,7 @@ from logging import Logger
 from uuid import uuid4
 
 from langchain_core.runnables import RunnableConfig
+from langchain_core.runnables.config import var_child_runnable_config
 from langfuse import Langfuse
 from langfuse.langchain import CallbackHandler
 from langfuse.model import PromptClient, TextPromptClient
@@ -134,7 +135,11 @@ class LangfuseClient:
             ) from e
 
     def build_config(
-        self, session_id: str | None = None, langfuse_prompt: PromptClient | None = None
+        self,
+        session_id: str | None = None,
+        langfuse_prompt: PromptClient | None = None,
+        run_name: str | None = None,
+        trace_id: str | None = None,
     ) -> RunnableConfig:
         """Build a RunnableConfig with Langfuse callbacks and trace metadata.
 
@@ -143,11 +148,19 @@ class LangfuseClient:
             langfuse_prompt (PromptClient | None): Optional Langfuse prompt reference.
                 With the custom callback handler, nested LangChain generations can
                 link this prompt to the current trace.
+            run_name (str | None): Optional LangChain run name; used as the trace
+                tree name of the invoked chain (for example `categorize_ticket`)
+                instead of the generic runnable name.
 
         Returns:
             RunnableConfig: Config with `callbacks` containing the Langfuse callback handler and `metadata`
                 containing `"langfuse_session_id"` set to the session ID and `"langfuse_tags"`
                 set to the tags configured on this client (for example the usecase name).
+
+                When the call happens inside an already traced LangChain run (a
+                LangGraph node, tool, or middleware), the callbacks are omitted so
+                LangChain inherits the parent run's callbacks and the invocation
+                nests into the current trace instead of starting a separate one.
         """
         if session_id is None:
             session_id = generate_session_id()
@@ -160,7 +173,22 @@ class LangfuseClient:
         if langfuse_prompt is not None:
             metadata["langfuse_prompt"] = langfuse_prompt
 
-        return RunnableConfig(callbacks=[self.langfuse_handler], metadata=metadata)
+        config: RunnableConfig = RunnableConfig(metadata=metadata)
+        if run_name is not None:
+            config["run_name"] = run_name
+
+        ambient_config = var_child_runnable_config.get()
+        if ambient_config is not None and ambient_config.get("callbacks") is not None:
+            # Nested inside a traced parent run: keep the parent's callbacks so
+            # this call becomes a child span of the current trace.
+            return config
+
+        # A graph invocation gets its own handler and a caller-provided trace id,
+        # so concurrent requests never read a shared handler's last trace id.
+        config["callbacks"] = [
+            CallbackHandler(trace_context={"trace_id": trace_id}) if trace_id is not None else self.langfuse_handler
+        ]
+        return config
 
     def attach_evaluation_to_trace(
         self,

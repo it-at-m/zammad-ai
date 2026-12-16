@@ -1,13 +1,12 @@
-"""Answer module for Zammad AI, responsible for generating structured responses to user questions using an agent-based approach."""
+"""Answer building blocks shared with the agentic pipeline.
 
-from .agent import AgentContext, AnswerCandidate
+The legacy `AnswerService` orchestration was dissolved into the agentic loop
+(`app.agent`); this package keeps the reusable pieces: judge, formatting chain,
+and the DLF/Qdrant clients backing the retrieval tools in `app.agent.retrieval`.
+"""
+
 from .judge import JudgeHandler
-from .service import AnswerService, get_answer_service
 
 __all__: list[str] = [
-    "AgentContext",
-    "AnswerService",
     "JudgeHandler",
-    "get_answer_service",
-    "AnswerCandidate",
 ]

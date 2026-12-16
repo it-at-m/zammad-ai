@@ -1,8 +1,1 @@
-"""Triage service package for Zammad AI."""
-
-from .triage import TriageService, get_triage_service
-
-__all__: list[str] = [
-    "get_triage_service",
-    "TriageService",
-]
+"""Triage building blocks shared by the agentic pipeline: rules, GenAI handler, and helpers."""

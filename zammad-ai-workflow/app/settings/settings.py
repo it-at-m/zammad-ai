@@ -312,12 +312,13 @@ def _validate_usecases(usecases: list[UseCaseSettings], router: RouterSettings |
     if len(names) != len(set(names)):
         raise ValueError("Usecase names must be unique")
 
+    root_only_keys = {"api", "kafka", "langfuse_enabled", "router", "usecases"}
     for usecase in usecases:
-        if "kafka" in usecase.config:
+        forbidden = sorted(root_only_keys.intersection(usecase.config))
+        if forbidden:
             raise ValueError(
-                f"Usecase '{usecase.name}' must not override 'kafka' settings: Kafka subscribers "
-                "bind to the shared root configuration, and a per-usecase override such as a "
-                "different retry_topic would strand retry events on a topic that no subscriber consumes."
+                f"Usecase '{usecase.name}' must not override root-only settings: {', '.join(forbidden)}. "
+                "These settings configure shared application infrastructure rather than an isolated usecase runtime."
             )
 
     if router is not None and router.unmatched_policy == "fallback":

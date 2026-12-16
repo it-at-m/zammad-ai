@@ -9,12 +9,14 @@ import pytest
 from pydantic import HttpUrl, SecretStr
 
 import app.polling.service as polling_service_module
+from app.agent.service import PipelineResult
 from app.errors import (
     TicketAlreadyProcessedError,
     TicketNotFoundError,
     TriageError,
     ZammadPayloadParseError,
 )
+from app.models.answer import AnswerResult, StaticAnswer
 from app.models.triage import TriageResult
 from app.models.zammad import ZammadTicket
 from app.polling.service import PollingConfigurationError, PollingService
@@ -49,31 +51,39 @@ def _fake_client(search_results: list[int] | None) -> FakeZammadClient:
     return client
 
 
+def _pipeline_result() -> PipelineResult:
+    """Return a minimal PipelineResult wrapping the polling test triage result."""
+    return PipelineResult(
+        triage=_triage_result(),
+        answer=AnswerResult(response=StaticAnswer(response="answer"), trace_id=None),
+    )
+
+
 def _build_service(settings: ZammadAISettings, zammad_client: object) -> tuple[PollingService, AsyncMock, AsyncMock]:
-    """Create a PollingService backed by mock triage and action services.
+    """Create a PollingService backed by mock agent and action services.
 
     Parameters:
         settings (ZammadAISettings): Settings containing the polling configuration.
-        zammad_client (object): Client exposed via the fake triage service's `zammad_client`.
+        zammad_client (object): Client exposed via the fake agent service's `zammad_client`.
 
     Returns:
-        tuple[PollingService, AsyncMock, AsyncMock]: The polling service, the `perform_triage`
+        tuple[PollingService, AsyncMock, AsyncMock]: The polling service, the `run_ticket`
         mock, and the `execute_action` mock.
     """
-    triage_service = MagicMock()
-    triage_service.zammad_client = zammad_client
-    perform_triage = AsyncMock(return_value=_triage_result())
-    triage_service.perform_triage = perform_triage
+    agent_service = MagicMock()
+    agent_service.zammad_client = zammad_client
+    run_ticket = AsyncMock(return_value=_pipeline_result())
+    agent_service.run_ticket = run_ticket
     action_service = MagicMock()
     execute_action = AsyncMock(return_value=None)
     action_service.execute_action = execute_action
     service = PollingService(
         settings=settings,
-        triage_service=triage_service,
+        agent_service=agent_service,
         action_service=action_service,
         resolver=UseCaseResolver(settings.usecases),
     )
-    return service, perform_triage, execute_action
+    return service, run_ticket, execute_action
 
 
 def _make_settings(settings_factory: Callable[..., ZammadAISettings], **polling_overrides: object) -> ZammadAISettings:
@@ -100,13 +110,13 @@ def fake_client_is_api_client(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_search_and_process_happy_path(settings_factory: Callable[..., ZammadAISettings]) -> None:
     """Tickets returned by the search should be triaged, executed, and marked processed."""
     settings = _make_settings(settings_factory)
-    service, perform_triage, execute_action = _build_service(settings, _fake_client([1, 2]))
+    service, run_ticket, execute_action = _build_service(settings, _fake_client([1, 2]))
 
     await service._run_cycle()
 
-    assert perform_triage.await_count == 2
-    first_ticket = perform_triage.await_args_list[0].kwargs["ticket"]
-    second_ticket = perform_triage.await_args_list[1].kwargs["ticket"]
+    assert run_ticket.await_count == 2
+    first_ticket = run_ticket.await_args_list[0].kwargs["ticket"]
+    second_ticket = run_ticket.await_args_list[1].kwargs["ticket"]
     assert {first_ticket.id, second_ticket.id} == {1, 2}
     assert execute_action.await_count == 2
     assert execute_action.await_args_list[0].kwargs["ticket_id"] in (1, 2)
@@ -118,12 +128,12 @@ async def test_search_and_process_happy_path(settings_factory: Callable[..., Zam
 async def test_dedupe_skips_recently_processed(settings_factory: Callable[..., ZammadAISettings]) -> None:
     """Recently processed tickets must not be triaged again in a later cycle."""
     settings = _make_settings(settings_factory, processed_ttl_seconds=3600)
-    service, perform_triage, _ = _build_service(settings, _fake_client([1]))
+    service, run_ticket, _ = _build_service(settings, _fake_client([1]))
 
     await service._run_cycle()
     await service._run_cycle()
 
-    assert perform_triage.await_count == 1
+    assert run_ticket.await_count == 1
     assert set(service._processed) == {1}
 
 
@@ -131,12 +141,12 @@ async def test_dedupe_skips_recently_processed(settings_factory: Callable[..., Z
 async def test_dedupe_expires_after_ttl(settings_factory: Callable[..., ZammadAISettings]) -> None:
     """Deduplication entries older than the TTL must allow reprocessing."""
     settings = _make_settings(settings_factory, processed_ttl_seconds=100)
-    service, perform_triage, _ = _build_service(settings, _fake_client([1]))
+    service, run_ticket, _ = _build_service(settings, _fake_client([1]))
     service._processed[1] = monotonic() - 101
 
     await service._run_cycle()
 
-    assert perform_triage.await_count == 1
+    assert run_ticket.await_count == 1
     assert 1 in service._processed
 
 
@@ -146,11 +156,11 @@ async def test_ticket_not_found_does_not_raise(settings_factory: Callable[..., Z
     settings = _make_settings(settings_factory)
     client = _fake_client([1])
     client.get_ticket = AsyncMock(side_effect=TicketNotFoundError("gone"))
-    service, perform_triage, execute_action = _build_service(settings, client)
+    service, run_ticket, execute_action = _build_service(settings, client)
 
     await service._run_cycle()
 
-    perform_triage.assert_not_awaited()
+    run_ticket.assert_not_awaited()
     execute_action.assert_not_awaited()
     assert 1 not in service._processed
 
@@ -171,11 +181,11 @@ async def test_permanent_lookup_error_marks_processed(
     settings = _make_settings(settings_factory)
     client = _fake_client([1])
     client.get_ticket = AsyncMock(side_effect=lookup_error)
-    service, perform_triage, _ = _build_service(settings, client)
+    service, run_ticket, _ = _build_service(settings, client)
 
     await service._run_cycle()
 
-    perform_triage.assert_not_awaited()
+    run_ticket.assert_not_awaited()
     assert 1 in service._processed
 
     await service._run_cycle()
@@ -188,7 +198,7 @@ async def test_retryable_lookup_error_not_marked(settings_factory: Callable[...,
     settings = _make_settings(settings_factory)
     client = _fake_client([1])
     client.get_ticket = AsyncMock(side_effect=ZammadRetryableError("transient"))
-    service, perform_triage, _ = _build_service(settings, client)
+    service, run_ticket, _ = _build_service(settings, client)
 
     await service._run_cycle()
 
@@ -199,29 +209,29 @@ async def test_retryable_lookup_error_not_marked(settings_factory: Callable[...,
 async def test_permanent_error_marks_processed(settings_factory: Callable[..., ZammadAISettings]) -> None:
     """Permanent triage failures should mark the ticket and leave it unprocessed in later cycles."""
     settings = _make_settings(settings_factory)
-    service, perform_triage, _ = _build_service(settings, _fake_client([1, 2]))
+    service, run_ticket, _ = _build_service(settings, _fake_client([1, 2]))
 
-    async def _side_effect(*, ticket: ZammadTicket) -> TriageResult:
+    async def _side_effect(*, ticket: ZammadTicket) -> PipelineResult:
         if ticket.id == 1:
             raise TriageError("permanent", retryable=False)
-        return _triage_result()
+        return _pipeline_result()
 
-    perform_triage.side_effect = _side_effect
+    run_ticket.side_effect = _side_effect
 
     await service._run_cycle()
     assert 1 in service._processed
     assert 2 in service._processed
 
     await service._run_cycle()
-    assert perform_triage.await_count == 2  # ticket 1 not retried, ticket 2 skipped via dedupe
+    assert run_ticket.await_count == 2  # ticket 1 not retried, ticket 2 skipped via dedupe
 
 
 @pytest.mark.asyncio
 async def test_retryable_error_not_marked_for_retry(settings_factory: Callable[..., ZammadAISettings]) -> None:
     """Retryable triage failures must not mark the ticket as processed."""
     settings = _make_settings(settings_factory)
-    service, perform_triage, _ = _build_service(settings, _fake_client([1]))
-    perform_triage.side_effect = TriageError("retryable", retryable=True)
+    service, run_ticket, _ = _build_service(settings, _fake_client([1]))
+    run_ticket.side_effect = TriageError("retryable", retryable=True)
 
     await service._run_cycle()
 
@@ -233,18 +243,18 @@ async def test_one_ticket_failure_does_not_block_others(settings_factory: Callab
     """A retryable failure on one ticket must not prevent processing the next ticket."""
     settings = _make_settings(settings_factory)
     client = _fake_client([1, 2])
-    service, perform_triage, execute_action = _build_service(settings, client)
+    service, run_ticket, execute_action = _build_service(settings, client)
 
-    async def _side_effect(*, ticket: ZammadTicket) -> TriageResult:
+    async def _side_effect(*, ticket: ZammadTicket) -> PipelineResult:
         if ticket.id == 1:
             raise TriageError("retryable", retryable=True)
-        return _triage_result()
+        return _pipeline_result()
 
-    perform_triage.side_effect = _side_effect
+    run_ticket.side_effect = _side_effect
 
     await service._run_cycle()
 
-    assert perform_triage.await_count == 2
+    assert run_ticket.await_count == 2
     assert execute_action.await_count == 1
     assert 1 not in service._processed
     assert 2 in service._processed
@@ -261,15 +271,15 @@ async def test_already_processed_ticket_skipped(
 
     monkeypatch.setattr(polling_service_module, "ensure_ticket_not_already_processed", _raise_already_processed)
     settings = _make_settings(settings_factory)
-    service, perform_triage, _ = _build_service(settings, _fake_client([1]))
+    service, run_ticket, _ = _build_service(settings, _fake_client([1]))
 
     await service._run_cycle()
 
     assert 1 in service._processed
-    perform_triage.assert_not_awaited()
+    run_ticket.assert_not_awaited()
 
     await service._run_cycle()
-    perform_triage.assert_not_awaited()
+    run_ticket.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -291,14 +301,14 @@ async def test_pagination_fetches_next_page_on_full_page(settings_factory: Calla
     settings = _make_settings(settings_factory, per_page=2, max_pages=2)
     client = _fake_client([1, 2])
     client.search_tickets = AsyncMock(side_effect=[[1, 2], [3]])
-    service, perform_triage, _ = _build_service(settings, client)
+    service, run_ticket, _ = _build_service(settings, client)
 
     await service._run_cycle()
 
     assert client.search_tickets.await_count == 2
     assert [call.kwargs["page"] for call in client.search_tickets.await_args_list] == [1, 2]
-    assert perform_triage.await_count == 3
-    assert {call.kwargs["ticket"].id for call in perform_triage.await_args_list} == {1, 2, 3}
+    assert run_ticket.await_count == 3
+    assert {call.kwargs["ticket"].id for call in run_ticket.await_args_list} == {1, 2, 3}
 
 
 @pytest.mark.asyncio
@@ -315,7 +325,7 @@ async def test_eai_client_rejected(settings_factory: Callable[..., ZammadAISetti
     with pytest.raises(PollingConfigurationError):
         PollingService(
             settings=settings,
-            triage_service=MagicMock(),
+            agent_service=MagicMock(),
             action_service=MagicMock(),
             resolver=UseCaseResolver(settings.usecases),
         )
@@ -335,7 +345,7 @@ async def test_polling_requires_api_client(settings_factory: Callable[..., Zamma
 async def test_start_runs_cycle_and_stop_cancels_task(settings_factory: Callable[..., ZammadAISettings]) -> None:
     """start() should create the polling task and stop() must cancel it cleanly."""
     settings = _make_settings(settings_factory, interval_seconds=1)
-    service, perform_triage, _ = _build_service(settings, _fake_client([1]))
+    service, run_ticket, _ = _build_service(settings, _fake_client([1]))
 
     service.start()
     task = service._task
@@ -346,7 +356,7 @@ async def test_start_runs_cycle_and_stop_cancels_task(settings_factory: Callable
 
     assert service._task is None
     assert task.cancelled() or task.done()
-    perform_triage.assert_not_awaited()
+    run_ticket.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -360,13 +370,13 @@ async def test_missing_group_name_resolved_for_group_name_polling_match(
     client = _fake_client([1])
     client.get_ticket = AsyncMock(return_value=ZammadTicket(id=1, group_id=5, group_name=None))
     client.get_group_name = AsyncMock(return_value="Example Group")
-    service, perform_triage, _ = _build_service(settings, client)
+    service, run_ticket, _ = _build_service(settings, client)
 
     await service._run_cycle()
 
     client.get_group_name.assert_awaited_once_with(5)
-    assert perform_triage.await_count == 1
-    assert perform_triage.await_args_list[0].kwargs["ticket"].group_name == "Example Group"
+    assert run_ticket.await_count == 1
+    assert run_ticket.await_args_list[0].kwargs["ticket"].group_name == "Example Group"
 
 
 @pytest.mark.asyncio
@@ -380,13 +390,13 @@ async def test_existing_group_name_preserved_without_lookup(
     client = _fake_client([1])
     client.get_ticket = AsyncMock(return_value=ZammadTicket(id=1, group_id=5, group_name="Example Group"))
     client.get_group_name = AsyncMock(return_value="Other")
-    service, perform_triage, _ = _build_service(settings, client)
+    service, run_ticket, _ = _build_service(settings, client)
 
     await service._run_cycle()
 
     client.get_group_name.assert_not_awaited()
-    assert perform_triage.await_count == 1
-    assert perform_triage.await_args_list[0].kwargs["ticket"].group_name == "Example Group"
+    assert run_ticket.await_count == 1
+    assert run_ticket.await_args_list[0].kwargs["ticket"].group_name == "Example Group"
 
 
 @pytest.mark.asyncio
@@ -400,28 +410,30 @@ async def test_transient_group_name_failure_is_retried_without_marking(
     client = _fake_client([1])
     client.get_ticket = AsyncMock(return_value=ZammadTicket(id=1, group_id=5, group_name=None))
     client.get_group_name = AsyncMock(side_effect=ZammadRetryableError("transient"))
-    service, perform_triage, _ = _build_service(settings, client)
+    service, run_ticket, _ = _build_service(settings, client)
 
     await service._run_cycle()
 
-    perform_triage.assert_not_awaited()
+    run_ticket.assert_not_awaited()
     assert 1 not in service._processed
 
 
 @pytest.mark.asyncio
-async def test_vanished_group_marks_ticket_processed(
+async def test_vanished_group_is_reconsidered_on_later_cycles(
     settings_factory: Callable[..., ZammadAISettings],
 ) -> None:
-    """A ticket whose group no longer exists must be skipped as unmatched and marked processed."""
+    """An unmatched ticket stays eligible when its group metadata changes later."""
     usecase = UseCaseSettings(name="example-usecase", polling_match=[PollingMatch(group_name="Example Group")])
     settings = _make_settings(settings_factory)
     settings = settings_factory(polling=settings.polling, usecases=[usecase], usecase=usecase)
     client = _fake_client([1])
     client.get_ticket = AsyncMock(return_value=ZammadTicket(id=1, group_id=5, group_name=None))
     client.get_group_name = AsyncMock(side_effect=TicketNotFoundError("group gone"))
-    service, perform_triage, _ = _build_service(settings, client)
+    service, run_ticket, _ = _build_service(settings, client)
 
     await service._run_cycle()
 
-    perform_triage.assert_not_awaited()
-    assert 1 in service._processed
+    run_ticket.assert_not_awaited()
+    assert 1 not in service._processed
+    await service._run_cycle()
+    assert client.get_ticket.await_count == 2

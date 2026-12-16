@@ -62,8 +62,7 @@ qdrant:
   url: http://localhost:6333
   # API key for Qdrant; always set in production.
   api_key: null
-  # Optional vector namespace within the collection.
-  vector_name: null
+  # Optional vector namespace within the collection. Leave unset for the default vector.
   # Must match the output dimension of the configured embedding_model.
   vector_dimension: 1024
   # HTTP timeout in seconds for Qdrant client operations.
@@ -88,7 +87,9 @@ qdrant:
 # into its own Qdrant collection during a single job run. Targets inherit all
 # unspecified qdrant and zammad fields from the root configuration above and
 # define their own laws. Every target must define a collection_name and a
-# knowledge_base_id; target names and collection names must be unique.
+# knowledge_base_id; target names and collection names must be unique. Target
+# overrides are limited to qdrant.collection_name and zammad.knowledge_base_id,
+# zammad.category_ids, and zammad.rss_feed_token; explicit target values win.
 targets:
   - name: default
     qdrant:

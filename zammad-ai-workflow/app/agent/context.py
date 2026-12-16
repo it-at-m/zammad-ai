@@ -1,4 +1,4 @@
-"""AgentContext contract for the agentic loop (stub).
+"""AgentContext contract for the agentic loop.
 
 This model defines exactly which fields `route_request` writes and which fields the
 submit gate and the deterministic loop exit read.
@@ -32,30 +32,40 @@ Contract:
   made; the counter lives in the context, so the budget spans repair re-entries
   into the loop subgraph. The judge node maps an unsubmitted exhausted run to the
   `NoAnswerPossible` path.
-- `knowledgebase_context` (inherited) is seeded once at graph entry by the
-  `_build_kb_context` helper exported from `app.answer.middleware`; the existing
-  knowledge-base middleware then skips its own query generation.
+- `knowledgebase_context` is seeded once at graph entry by the `build_kb_context`
+  helper from `app.agent.context_middleware`; the knowledge-base middleware then
+  skips its own query generation.
 """
 
 from asyncio import Lock
 
-from pydantic import Field, PrivateAttr
+from pydantic import BaseModel, Field, PrivateAttr
 
-from app.answer.agent import AgentContext as AnswerAgentContext
+from app.answer.dlf import DLFClient
+from app.answer.knowledgebase import QdrantKBClient
 from app.models.answer import AnswerCandidate, NoAnswerPossible, StaticAnswer
 from app.models.triage import CategorizationResult
 from app.settings.triage import Action, Category
 
 
-class AgentContext(AnswerAgentContext):
-    """Runtime context for the agentic loop, extending the answer agent context.
+class AgentContext(BaseModel):
+    """Runtime context for one agentic loop run.
 
-    Inherits `qdrant_kb_client`, `dlf_client`, `knowledgebase_context`, and
-    `searched_laws` from `app.answer.agent.AgentContext`, so the existing
-    knowledge-base and context-trimming middleware keep working unchanged.
+    Carries the retrieval clients and seeded knowledge-base context the retrieval
+    tools and middleware use, plus the routing and submit state written by the
+    loop's tools and read by the middleware and the deterministic loop exit.
     """
 
     _submit_lock: Lock = PrivateAttr(default_factory=Lock)
+
+    model_config = {
+        "arbitrary_types_allowed": True,  # Allow arbitrary types like QdrantKBClient and DLFClient
+    }
+
+    qdrant_kb_client: QdrantKBClient
+    dlf_client: DLFClient | None
+    knowledgebase_context: str | None = None
+    searched_laws: set[str] = Field(default_factory=set)
 
     user_text: str | None = Field(
         default=None,

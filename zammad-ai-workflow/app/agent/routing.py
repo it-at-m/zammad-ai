@@ -50,7 +50,8 @@ from app.agent.context import AgentContext
 from app.agent.prompts import RoutingPromptAssembler, RoutingPrompts
 from app.errors import GenAIError, TriageCategoryWrongError, TriageError
 from app.models.triage import CategorizationResult
-from app.settings.triage import Action, Category
+from app.settings.triage import Action, ActionRule, Category
+from app.triage.rules import ExtractionHandler, resolve_action_name
 from app.utils.logging import getLogger
 
 logger: Logger = getLogger("zammad-ai.agent.routing")
@@ -134,6 +135,71 @@ class ActionRuleResolver(Protocol):
             GenAIError: If a condition extraction sub-call fails with a provider error.
         """
         ...
+
+
+class RuleActionResolver:
+    """Production `ActionRuleResolver` binding the extracted rule evaluation.
+
+    Delegates to `app.triage.rules.resolve_action_name` — the behavior-neutral
+    extraction of `TriageService.get_action_name` — so the route tool and the
+    legacy triage service evaluate identical rules with identical lazy extraction
+    of message-dependent condition values. Errors from the extraction sub-calls
+    propagate unchanged; the route tool wraps them into a retryable `TriageError`.
+    """
+
+    def __init__(
+        self,
+        handler: ExtractionHandler,
+        action_rules: list[ActionRule],
+        no_category_name: str,
+        no_action_name: str,
+    ) -> None:
+        """Bind the extraction handler and the configured rule set.
+
+        Parameters:
+            handler (ExtractionHandler): Extraction sub-calls used to resolve
+                condition values such as `days_since_request` or `processing_id`;
+                the production handler is `GenAIHandler`.
+            action_rules (list[ActionRule]): Configured action rules
+                (`triage.action_rules`).
+            no_category_name (str): Name of the fallback category; a missing or
+                fallback category always resolves to the fallback action.
+            no_action_name (str): Fallback action name returned when no rule or
+                matching condition is found (`triage.no_action_name`).
+        """
+        self._handler = handler
+        self._action_rules = action_rules
+        self._no_category_name = no_category_name
+        self._no_action_name = no_action_name
+
+    async def resolve_action(
+        self,
+        categorization_result: CategorizationResult,
+        message: str,
+        session_id: str | None = None,
+    ) -> str:
+        """Resolve the action name for a categorization result.
+
+        Parameters:
+            categorization_result (CategorizationResult): The categorization outcome whose category guides rule selection.
+            message (str): Text used to extract condition values when a rule needs them.
+            session_id (str | None): Session identifier forwarded to GenAI extraction calls.
+
+        Returns:
+            str: The chosen action name, or the fallback action name when no rule or matching condition is found.
+
+        Raises:
+            GenAIError: If a condition extraction sub-call fails with a provider error.
+        """
+        return await resolve_action_name(
+            handler=self._handler,
+            categorization_result=categorization_result,
+            message=message,
+            action_rules=self._action_rules,
+            no_category_name=self._no_category_name,
+            no_action_name=self._no_action_name,
+            session_id=session_id,
+        )
 
 
 def build_route_tool(

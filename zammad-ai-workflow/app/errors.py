@@ -177,8 +177,8 @@ class TriageJudgeError(TriageError):
     """Raised for judge-phase failures."""
 
 
-class AnswerServiceError(AppError):
-    """Base exception for answer service orchestration failures."""
+class AnswerError(AppError):
+    """Base exception for answer loop failures."""
 
 
 class ActionExecutionError(AppError):
