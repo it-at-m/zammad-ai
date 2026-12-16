@@ -100,9 +100,12 @@ async def build_kb_context(runtime: Any, query_model: BaseChatModel, messages: S
         str: The formatted knowledge-base context, or an empty-context notice when
         no query could be generated or no documents were found.
     """
-    query = await _generate_query(query_model, messages)
+    # The standalone answer prompt can add classification context to its human
+    # message. Retrieval must remain based on the original customer text.
+    query_messages = [HumanMessage(content=runtime.context.user_text or "")]
+    query = await _generate_query(query_model, query_messages)
     if not query:
-        query = _latest_user_message(messages)
+        query = runtime.context.user_text or ""
 
     if not query:
         return KB_CONTEXT_HEADER + "\n\n" + KB_CONTEXT_EMPTY

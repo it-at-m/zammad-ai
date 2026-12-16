@@ -109,52 +109,42 @@ class ActionService:
 
             if isinstance(response, NoAnswerPossible):
                 self.logger.info(f"No answer generated for ticket {ticket_id} with category {category}")
-                if original_group_id is None:
-                    await self._post_no_action_internal_note(
-                        ticket_id=ticket_id,
-                        category=category,
-                        action=action,
-                        reason=f"{reason}\n\nNo answer possible. Explanation:\n{response.reasoning}",
-                        allow_in_ai_group=allow_in_ai_group,
-                        allow_no_answer_internal_note=allow_no_answer_internal_note,
-                    )
-                else:
-                    await self._post_no_action_internal_note(
-                        ticket_id=ticket_id,
-                        category=category,
-                        action=action,
-                        reason=f"{reason}\n\nNo answer possible. Explanation:\n{response.reasoning}",
-                        original_group_id=original_group_id,
-                        original_group_name=original_group_name,
-                        allow_in_ai_group=allow_in_ai_group,
-                        allow_no_answer_internal_note=allow_no_answer_internal_note,
-                    )
+                try:
+                    note_kwargs: dict[str, object] = {
+                        "ticket_id": ticket_id,
+                        "category": category,
+                        "action": action,
+                        "reason": f"{reason}\n\nNo answer possible. Explanation:\n{response.reasoning}",
+                        "allow_in_ai_group": allow_in_ai_group,
+                        "allow_no_answer_internal_note": allow_no_answer_internal_note,
+                    }
+                    if original_group_id is not None:
+                        note_kwargs["original_group_id"] = original_group_id
+                        note_kwargs["original_group_name"] = original_group_name
+                    await self._post_no_action_internal_note(**note_kwargs)  # ty: ignore[invalid-argument-type]
+                except Exception:
+                    self.logger.error("Failed to post no-answer internal note.", exc_info=True)
                 if self.settings.frontend.feedback.post_internal_note:
-                    feedback_trace_id = self._create_feedback_trace(
-                        user_text=triage.user_text[: self.max_user_text_length],
-                        response=response,
-                        session_id=effective_session_id,
-                    )
-                    if original_group_id is None:
-                        await self._post_feedback_internal_note(
-                            ticket_id=ticket_id,
+                    try:
+                        feedback_trace_id = self._create_feedback_trace(
                             user_text=triage.user_text[: self.max_user_text_length],
                             response=response,
-                            trace_id=feedback_trace_id,
-                            allow_in_ai_group=allow_in_ai_group,
-                            allow_no_answer_internal_note=allow_no_answer_internal_note,
+                            session_id=effective_session_id,
                         )
-                    else:
-                        await self._post_feedback_internal_note(
-                            ticket_id=ticket_id,
-                            user_text=triage.user_text[: self.max_user_text_length],
-                            response=response,
-                            trace_id=feedback_trace_id,
-                            original_group_id=original_group_id,
-                            original_group_name=original_group_name,
-                            allow_in_ai_group=allow_in_ai_group,
-                            allow_no_answer_internal_note=allow_no_answer_internal_note,
-                        )
+                        feedback_kwargs: dict[str, object] = {
+                            "ticket_id": ticket_id,
+                            "user_text": triage.user_text[: self.max_user_text_length],
+                            "response": response,
+                            "trace_id": feedback_trace_id,
+                            "allow_in_ai_group": allow_in_ai_group,
+                            "allow_no_answer_internal_note": allow_no_answer_internal_note,
+                        }
+                        if original_group_id is not None:
+                            feedback_kwargs["original_group_id"] = original_group_id
+                            feedback_kwargs["original_group_name"] = original_group_name
+                        await self._post_feedback_internal_note(**feedback_kwargs)  # ty: ignore[invalid-argument-type]
+                    except Exception:
+                        self.logger.error("Failed to post feedback internal note.", exc_info=True)
                 record_kafka_ticket_outcome(
                     category=category,
                     action_type=triage.action.type,

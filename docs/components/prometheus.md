@@ -23,14 +23,14 @@ These metrics are labeled by HTTP method, resolved route path, and status code.
 
 ### Triage Metrics
 
-Registered for dashboard continuity; emission moves to the agentic pipeline's triage-mode runs (see `docs/agent-loop-migration.md`):
+Emitted by the agentic pipeline's triage-mode runs:
 
 - `zammad_ai_triage_run_duration_seconds`
 - `zammad_ai_triage_runs_in_progress`
 
 ### Answer Metrics
 
-Registered for dashboard continuity; emission moves to the agentic pipeline's answer-mode runs (see `docs/agent-loop-migration.md`):
+Emitted by the agentic pipeline's answer-mode runs:
 
 - `zammad_ai_answer_run_duration_seconds`
 - `zammad_ai_answer_runs_in_progress`

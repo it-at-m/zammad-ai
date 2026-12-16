@@ -11,10 +11,9 @@ from app.settings import ZammadAISettings, get_settings
 
 T = TypeVar("T")
 
-# A model turn in the embedded agent graph consumes up to three LangGraph
-# supersteps. The outer graph also needs entry, judge, formatting, and response
-# guardrail steps; repairs re-enter the loop twice each.
-AGENT_LOOP_SUPERSTEPS_PER_TURN = 3
+# A retrieval turn has five serial supersteps: middleware hooks, model, and
+# tools. The outer graph needs entry and exit steps; repairs re-enter the loop.
+AGENT_LOOP_SUPERSTEPS_PER_TURN = 5
 AGENT_GRAPH_FIXED_SUPERSTEPS = 7
 AGENT_GRAPH_SUPERSTEPS_PER_REPAIR = 2
 

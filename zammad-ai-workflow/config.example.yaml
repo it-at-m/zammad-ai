@@ -93,10 +93,10 @@ genai:
 #  judge_model: "gpt-4.1-mini" # Model for triage judgment (can be same as chat_model)
 #  embedding_model: "text-embedding-3-large" # Model for embeddings
 #  # Ensure you set all role-specific values explicitly when upgrading existing configs.
-#  triage_thinking: null # For example, {"type": "enabled", "budget_tokens": 1000}
+#  triage_thinking: null # For example, {"type": "enabled", "budget_tokens": 1024}
 #  answer_thinking: null # For example, {"type": "enabled", "budget_tokens": 2000}
-#  judge_thinking: null # For example, {"type": "enabled", "budget_tokens": 1000}
-#  format_thinking: null # For example, {"type": "enabled", "budget_tokens": 1000} (null inherits the answer thinking)
+#  judge_thinking: null # For example, {"type": "enabled", "budget_tokens": 1024}
+#  format_thinking: null # For example, {"type": "enabled", "budget_tokens": 1024} (null inherits the answer thinking)
 #
 #  triage_effort: null # Options: "max", "xhigh", "high", "medium" or "low"
 #  answer_effort: null # Options: "max", "xhigh", "high", "medium" or "low"

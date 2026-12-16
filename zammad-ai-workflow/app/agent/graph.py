@@ -95,7 +95,8 @@ MISSING_SUBMISSION_REASONING: str = (
 )
 
 MISSING_ROUTING_REASONING: str = (
-    "No answer was generated because the agent ended the run without resolving a category and action."
+    "No answer was generated because the agent ended the run without resolving a category and action; "
+    "the request could not be routed to a configured response workflow."
 )
 
 KBContextBuilder = Callable[[Any, BaseChatModel, Sequence[Any]], Awaitable[str]]
@@ -202,6 +203,7 @@ def build_agent_loop(
     chars_per_token: float = 3.0,
     law_ids_by_tool_name: Mapping[str, str] | None = None,
     max_agent_turns: int,
+    include_knowledgebase: bool = True,
 ) -> Any:
     """Build the inner agent loop with the unified middleware stack.
 
@@ -237,7 +239,7 @@ def build_agent_loop(
             build_submit_gate_middleware(),
             build_loop_exit_middleware(),
             build_turn_budget_middleware(max_agent_turns),
-            build_knowledgebase_middleware(query_model),
+            *([build_knowledgebase_middleware(query_model)] if include_knowledgebase else []),
             build_context_trimming_middleware(
                 context_window_tokens=context_window_tokens,
                 reserved_output_tokens=reserved_output_tokens,
@@ -294,7 +296,8 @@ def build_guardrails_input_node(guardrail_service: GuardrailEvaluator) -> GraphN
         if guardrail_service.settings.enabled and guardrail_service.settings.block_on_high_risk and not result:
             logger.warning("Input blocked by guardrails at the graph entry.")
             raise GuardrailBlockedError("Input failed safety checks", retryable=False)
-        return {"input_guardrails": "passed"}
+        outcome = "passed" if result else "not blocked: block_on_high_risk is disabled"
+        return {"input_guardrails": outcome}
 
     return guardrails_input_node
 
@@ -333,6 +336,9 @@ def build_kb_seed_node(
         """
         runtime = get_runtime(AgentContext)
         context = runtime.context
+        if context.action is not None and context.action.type in (ActionTypes.NoAction, ActionTypes.StaticAnswer):
+            context.knowledgebase_context = KB_CONTEXT_HEADER + "\n\n" + KB_CONTEXT_EMPTY
+            return {"kb_seed": "skipped: deterministic action does not require knowledge-base retrieval"}
         if context.knowledgebase_context:
             return {"kb_seed": "skipped: knowledge-base context already seeded"}
         try:
@@ -707,7 +713,8 @@ def build_response_guardrails_node(
         if guardrail_service.settings.enabled and guardrail_service.settings.block_on_high_risk and not result:
             logger.warning("Generated response blocked by guardrails.")
             raise GuardrailBlockedError("Generated response failed safety checks", retryable=False)
-        return {"response_guardrails": "passed"}
+        outcome = "passed" if result else "not blocked: block_on_high_risk is disabled"
+        return {"response_guardrails": outcome}
 
     return response_guardrails_node
 
@@ -790,13 +797,10 @@ def build_triage_graph(
     *,
     loop: Any,
     guardrail_service: GuardrailEvaluator,
-    kb_context_builder: KBContextBuilder,
-    query_model: BaseChatModel,
 ) -> Any:
     """Build the triage-mode graph serving `/api/v1/triage`.
 
-    The graph reuses the same entry path as the full graph (input guardrails and
-    the knowledge-base seed) with a loop that only offers `route_request` and
+    The graph evaluates input guardrails with a loop that only offers `route_request` and
     `submit_triage`, and ends right after the loop because there is no answer
     payload to judge or format. The facade reads the routing outcome from the
     run's `AgentContext`.
@@ -804,9 +808,6 @@ def build_triage_graph(
     Parameters:
         loop (Any): The compiled triage loop from `build_agent_loop`.
         guardrail_service (GuardrailEvaluator): Guardrail service for the entry node.
-        kb_context_builder (KBContextBuilder): Knowledge-base context builder for the
-            entry seed.
-        query_model (BaseChatModel): Model passed through to the KB builder.
 
     Returns:
         Any: The compiled triage graph. Invoke it with `{"messages": [user_message]}`
@@ -816,11 +817,9 @@ def build_triage_graph(
     # langgraph's stubs; the runtime behavior is covered by the integration tests.
     builder = StateGraph(AgentGraphState, context_schema=AgentContext)  # ty: ignore[invalid-argument-type]
     builder.add_node("guardrails_input", build_guardrails_input_node(guardrail_service))
-    builder.add_node("kb_seed", build_kb_seed_node(kb_context_builder, query_model))
     builder.add_node("agent_loop", loop)
     builder.add_edge(START, "guardrails_input")
-    builder.add_edge("guardrails_input", "kb_seed")
-    builder.add_edge("kb_seed", "agent_loop")
+    builder.add_edge("guardrails_input", "agent_loop")
     builder.add_edge("agent_loop", END)
     return builder.compile()
 

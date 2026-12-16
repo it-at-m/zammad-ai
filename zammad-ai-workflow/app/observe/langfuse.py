@@ -139,6 +139,7 @@ class LangfuseClient:
         session_id: str | None = None,
         langfuse_prompt: PromptClient | None = None,
         run_name: str | None = None,
+        trace_id: str | None = None,
     ) -> RunnableConfig:
         """Build a RunnableConfig with Langfuse callbacks and trace metadata.
 
@@ -182,7 +183,11 @@ class LangfuseClient:
             # this call becomes a child span of the current trace.
             return config
 
-        config["callbacks"] = [self.langfuse_handler]
+        # A graph invocation gets its own handler and a caller-provided trace id,
+        # so concurrent requests never read a shared handler's last trace id.
+        config["callbacks"] = [
+            CallbackHandler(trace_context={"trace_id": trace_id}) if trace_id is not None else self.langfuse_handler
+        ]
         return config
 
     def attach_evaluation_to_trace(

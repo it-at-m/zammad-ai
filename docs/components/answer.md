@@ -24,4 +24,4 @@ The answer package (`app/answer`) keeps the reusable answer-generation building 
 
 Multi-query expansion helpers shared by the Qdrant client and the agent loop's knowledge-base middleware.
 
-The legacy `AnswerService` orchestration was dissolved into the agent loop; see [Agent Loop](agent.md) and `docs/agent-loop-migration.md`.
+The legacy `AnswerService` orchestration was dissolved into the agent loop; see [Agent Loop](agent.md).

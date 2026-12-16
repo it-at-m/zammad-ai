@@ -1,6 +1,6 @@
 # Agent Loop Component
 
-The agent loop replaces the fixed triage → answer pipeline with one agentic run per ticket: a single `create_agent` loop decides when to route and what to retrieve, while fixed deterministic nodes around the loop handle guardrails, judge, and formatting. See `docs/agent-loop-migration.md` for the migration background.
+The agent loop replaces the fixed triage → answer pipeline with one agentic run per ticket: a single `create_agent` loop decides when to route and what to retrieve, while fixed deterministic nodes around the loop handle guardrails, judge, and formatting. This page describes the current architecture and its components.
 
 ## Overview
 

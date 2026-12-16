@@ -79,9 +79,21 @@ def make_service(
     monkeypatch.setattr(service_module, "build_kb_context", _fake_kb_context)
     monkeypatch.setattr(service_module, "QdrantKBClient", FakeQdrantKBClient)
 
-    async def _fake_format(candidate: Any, *, session_id: str | None = None) -> Any:
+    format_calls: list[Any] = []
+
+    async def _fake_format(
+        model: Any,
+        candidate: Any,
+        langfuse_client: Any,
+        prompt: str,
+        langfuse_prompt: Any,
+        *,
+        session_id: str | None = None,
+        tags: list[str] | None = None,
+    ) -> Any:
         """Format chain stand-in returning the candidate unchanged."""
-        del session_id
+        del model, langfuse_client, prompt, langfuse_prompt, session_id, tags
+        format_calls.append(candidate)
         return candidate
 
     monkeypatch.setattr(service_module, "format_answer", _fake_format)
@@ -92,6 +104,7 @@ def make_service(
         preparser_service=SimpleNamespace(preparse=lambda text: text),  # ty: ignore[invalid-argument-type]
         zammad_client=SimpleNamespace(),  # ty: ignore[invalid-argument-type]
     )
+    setattr(service, "_test_format_calls", format_calls)
     return service, model, handler, guardrails
 
 
@@ -173,6 +186,7 @@ async def test_run_ticket_full_pipeline(monkeypatch: pytest.MonkeyPatch, setting
     assert result.answer.trace_id is None
     assert len(model.calls) == 2
     assert len(handler.calls) == 1
+    assert len(getattr(service, "_test_format_calls")) == 1
     # The entry guardrails saw the prepared ticket message (including the legacy attachment notice).
     assert guardrails.input_calls == [USER_TEXT + "\n\n0 attachments were included."]
 

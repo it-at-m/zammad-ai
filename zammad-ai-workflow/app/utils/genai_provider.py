@@ -68,7 +68,11 @@ def _openai_role_config(
             reasoning: OpenAiEffortType | None = genai_settings.judge_reasoning_effort
         case "format":
             model: str = genai_settings.format_model or genai_settings.answer_model or genai_settings.chat_model
-            temp: float = genai_settings.format_temperature
+            temp: float = (
+                genai_settings.format_temperature
+                if genai_settings.format_temperature is not None
+                else genai_settings.answer_temperature
+            )
             # The format chain only reformats the drafted answer; an unset effort
             # inherits the answer configuration to keep the legacy behavior.
             reasoning: OpenAiEffortType | None = (
@@ -104,7 +108,11 @@ def _anthropic_role_config(
             effort: AnthropicEffortType | None = genai_settings.judge_effort
         case "format":
             model: str = genai_settings.format_model or genai_settings.answer_model or genai_settings.chat_model
-            temp: float = genai_settings.format_temperature
+            temp: float = (
+                genai_settings.format_temperature
+                if genai_settings.format_temperature is not None
+                else genai_settings.answer_temperature
+            )
             # The format chain only reformats the drafted answer; unset thinking and
             # effort inherit the answer configuration to keep the legacy behavior.
             thinking: ThinkingConfig | None = (

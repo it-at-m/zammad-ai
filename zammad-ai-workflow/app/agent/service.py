@@ -30,6 +30,7 @@ implementation, exactly as the dissolved services do today.
 
 from dataclasses import dataclass
 from logging import Logger
+from time import perf_counter
 from typing import Any
 
 from langchain.messages import HumanMessage
@@ -63,10 +64,16 @@ from app.errors import (
     ZammadRetryableError,
 )
 from app.guardrails import GuardrailService, get_guardrail_service
+from app.metrics import (
+    ANSWER_RUN_DURATION_SECONDS,
+    ANSWER_RUNS_IN_PROGRESS,
+    TRIAGE_RUN_DURATION_SECONDS,
+    TRIAGE_RUNS_IN_PROGRESS,
+)
 from app.models.answer import AnswerCandidate, AnswerResult, NoAnswerPossible
 from app.models.triage import TriageResult
 from app.models.zammad import ZammadTicket
-from app.observe.langfuse import LangfuseClient, generate_session_id
+from app.observe.langfuse import LangfuseClient, LangfuseError, generate_session_id
 from app.preparser.service import PreparserService, get_preparser_service
 from app.settings import ZammadAISettings
 from app.settings.answer import PromptSourceConfig
@@ -234,7 +241,9 @@ class AgentService:
                 tags=self.langfuse_tags,
             )
             logger.info("Judge handler initialized and enabled for answer evaluation and repair.")
-        self.repair_prompt, _, _ = self._resolve_prompt(judge_settings.repair_prompt, "judge repair prompt")
+        self.repair_prompt = ""
+        if judge_settings.enabled:
+            self.repair_prompt, _, _ = self._resolve_prompt(judge_settings.repair_prompt, "judge repair prompt")
 
         # Retrieval clients and tools.
         self.qdrant_kb_client = QdrantKBClient(
@@ -274,10 +283,10 @@ class AgentService:
             knowledge_base_id=settings.zammad.knowledge_base_id,
         )
         self.triage_graph = build_triage_graph(
-            loop=self._build_loop([self.route_tool] + triage_submit_tools, law_ids_by_tool_name),
+            loop=self._build_loop(
+                [self.route_tool] + triage_submit_tools, law_ids_by_tool_name, include_knowledgebase=False
+            ),
             guardrail_service=self.guardrail_service,
-            kb_context_builder=build_kb_context,
-            query_model=self.answer_chat_model,
         )
         self.answer_graph = build_agent_graph(
             loop=self._build_loop(retrieval_tools + submit_tools, law_ids_by_tool_name),
@@ -480,22 +489,20 @@ class AgentService:
                 payload; retryable.
         """
         context = self._build_context(customer_message, session_id)
+        trace_id = generate_session_id().replace("-", "") if self.langfuse_client is not None else None
         try:
             await self.ticket_graph.ainvoke(
                 {"messages": [HumanMessage(content=customer_message)]},
-                config=with_recursion_limit(self._build_config(session_id), self.settings),
+                config=with_recursion_limit(self._build_config(session_id, trace_id=trace_id), self.settings),
                 context=context,
             )
         except GuardrailBlockedError as e:
-            return self._blocked_pipeline_result(context, customer_message, session_id, e)
+            return self._blocked_pipeline_result(context, customer_message, session_id, e, trace_id=trace_id)
         except AppError:
             raise
         except Exception as e:
             logger.error("Agent pipeline failed.", exc_info=True)
             raise TriageError("Agent pipeline failed", retryable=True) from e
-        trace_id: str | None = (
-            self.langfuse_client.langfuse.get_current_trace_id() if self.langfuse_client is not None else None
-        )
         triage_result = self._triage_result_from_context(context, customer_message, session_id)
         payload = context.submitted_answer
         if payload is None:
@@ -550,6 +557,9 @@ class AgentService:
             session_id = generate_session_id()
 
         context = self._build_context(text, session_id)
+        TRIAGE_RUNS_IN_PROGRESS.inc()
+        started_at = perf_counter()
+        outcome = "success"
         try:
             await self.triage_graph.ainvoke(
                 {"messages": [HumanMessage(content=text)]},
@@ -557,6 +567,7 @@ class AgentService:
                 context=context,
             )
         except GuardrailBlockedError:
+            outcome = "blocked"
             logger.warning("Guardrails blocked the triage request; returning the no-category fallback.")
             return TriageResult(
                 user_text=text,
@@ -568,10 +579,15 @@ class AgentService:
                 extracted_values=None,
             )
         except AppError:
+            outcome = "error"
             raise
         except Exception as e:
+            outcome = "error"
             logger.error("Triage run failed.", exc_info=True)
             raise TriageError("Triage run failed", retryable=True) from e
+        finally:
+            TRIAGE_RUN_DURATION_SECONDS.labels(outcome=outcome).observe(perf_counter() - started_at)
+            TRIAGE_RUNS_IN_PROGRESS.dec()
         return self._triage_result_from_context(context, text, session_id)
 
     async def run_answer(
@@ -624,25 +640,32 @@ class AgentService:
         # The category is passed through as prompt context exactly like the legacy
         # `ActionService.get_answer`, which never validated the category name; a
         # synthetic category keeps that behavior while satisfying the submit gate.
+        prompt_text = f"Category: {category}\n\n{text}"
         context = self._build_context(text, session_id, category=Category(name=category), action=action_obj)
+        trace_id = generate_session_id().replace("-", "") if self.langfuse_client is not None else None
+        ANSWER_RUNS_IN_PROGRESS.inc()
+        started_at = perf_counter()
+        outcome = "success"
         try:
             await self.answer_graph.ainvoke(
-                {"messages": [HumanMessage(content=text)]},
-                config=with_recursion_limit(self._build_config(session_id), self.settings),
+                {"messages": [HumanMessage(content=prompt_text)]},
+                config=with_recursion_limit(self._build_config(session_id, trace_id=trace_id), self.settings),
                 context=context,
-            )
-            trace_id: str | None = (
-                self.langfuse_client.langfuse.get_current_trace_id() if self.langfuse_client is not None else None
             )
             payload = context.submitted_answer
             if payload is None:
                 raise AnswerError("The agent loop finished without an answer payload", retryable=True)
             return AnswerResult(response=payload, trace_id=trace_id)
         except AppError:
+            outcome = "error"
             raise
         except Exception as e:
+            outcome = "error"
             logger.error("Answer run failed.", exc_info=True)
             raise AnswerError("Answer run failed", retryable=True) from e
+        finally:
+            ANSWER_RUN_DURATION_SECONDS.labels(outcome=outcome).observe(perf_counter() - started_at)
+            ANSWER_RUNS_IN_PROGRESS.dec()
 
     def get_prompt_versions(self) -> dict[str, int | None]:
         """Return a dictionary mapping prompt names to their Langfuse version numbers.
@@ -686,7 +709,7 @@ class AgentService:
         if first_error is not None:
             raise first_error
 
-    def _build_config(self, session_id: str | None) -> RunnableConfig:
+    def _build_config(self, session_id: str | None, *, trace_id: str | None = None) -> RunnableConfig:
         """Build the runnable config for a graph invocation, with Langfuse callbacks when enabled.
 
         Parameters:
@@ -697,7 +720,7 @@ class AgentService:
         """
         if self.langfuse_client is None:
             return RunnableConfig()
-        return self.langfuse_client.build_config(session_id=session_id)
+        return self.langfuse_client.build_config(session_id=session_id, trace_id=trace_id)
 
     def _build_context(
         self,
@@ -728,7 +751,9 @@ class AgentService:
             action=action,
         )
 
-    def _build_loop(self, tools: list[BaseTool], law_ids_by_tool_name: dict[str, str]) -> Any:
+    def _build_loop(
+        self, tools: list[BaseTool], law_ids_by_tool_name: dict[str, str], *, include_knowledgebase: bool = True
+    ) -> Any:
         """Build the agent loop for one mode with the unified middleware stack.
 
         Parameters:
@@ -750,6 +775,7 @@ class AgentService:
             chars_per_token=self.settings.genai.chars_per_token,
             law_ids_by_tool_name=law_ids_by_tool_name,
             max_agent_turns=self.settings.pipeline.max_agent_turns,
+            include_knowledgebase=include_knowledgebase,
         )
 
     async def _format_answer(self, candidate: AnswerCandidate, *, session_id: str | None = None) -> AnswerCandidate:
@@ -795,7 +821,11 @@ class AgentService:
             AnswerError: If a Langfuse prompt source cannot be fetched.
             ValueError: If the prompt source type is unsupported.
         """
-        resolved = resolve_prompt_config(prompt_config, langfuse_client=self.langfuse_client)
+        try:
+            resolved = resolve_prompt_config(prompt_config, langfuse_client=self.langfuse_client)
+        except LangfuseError as e:
+            logger.error(f"Failed to resolve {prompt_source_name} from Langfuse.", exc_info=True)
+            raise AnswerError(f"Failed to resolve {prompt_source_name} from Langfuse", retryable=True) from e
         template_content: str = resolved.content
 
         renderer = get_template_renderer()
@@ -848,6 +878,8 @@ class AgentService:
         user_text: str,
         session_id: str,
         exc: GuardrailBlockedError,
+        *,
+        trace_id: str | None = None,
     ) -> PipelineResult:
         """Map a guardrail block to the legacy no-answer outcome.
 
@@ -884,9 +916,6 @@ class AgentService:
                 confidence=1.0,
                 extracted_values=None,
             )
-        trace_id: str | None = (
-            self.langfuse_client.langfuse.get_current_trace_id() if self.langfuse_client is not None else None
-        )
         logger.warning("Guardrails blocked ticket processing; returning the no-answer outcome.")
         return PipelineResult(
             triage=triage_result,
