@@ -101,11 +101,13 @@ async def build_kb_context(runtime: Any, query_model: BaseChatModel, messages: S
         no query could be generated or no documents were found.
     """
     # The standalone answer prompt can add classification context to its human
-    # message. Retrieval must remain based on the original customer text.
-    query_messages = [HumanMessage(content=runtime.context.user_text or "")]
+    # message. Retrieval must remain based on the original customer text. The
+    # message fallback retains compatibility with direct middleware callers.
+    user_text = getattr(runtime.context, "user_text", None)
+    query_messages = [HumanMessage(content=user_text)] if isinstance(user_text, str) and user_text else messages
     query = await _generate_query(query_model, query_messages)
     if not query:
-        query = runtime.context.user_text or ""
+        query = user_text if isinstance(user_text, str) else _latest_user_message(messages)
 
     if not query:
         return KB_CONTEXT_HEADER + "\n\n" + KB_CONTEXT_EMPTY
