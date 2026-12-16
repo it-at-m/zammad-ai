@@ -39,7 +39,13 @@ from langfuse.model import PromptClient
 
 from app.agent.context import AgentContext
 from app.agent.context_middleware import build_kb_context
-from app.agent.graph import build_agent_graph, build_agent_loop, build_triage_graph, no_action_answer
+from app.agent.graph import (
+    MISSING_ROUTING_REASONING,
+    build_agent_graph,
+    build_agent_loop,
+    build_triage_graph,
+    no_action_answer,
+)
 from app.agent.prompts import ConfiguredRoutingPromptAssembler
 from app.agent.retrieval import build_law_tool, search_dlf, search_knowledgebase
 from app.agent.routing import RuleActionResolver, build_route_tool
@@ -477,7 +483,7 @@ class AgentService:
         try:
             await self.ticket_graph.ainvoke(
                 {"messages": [HumanMessage(content=customer_message)]},
-                config=with_recursion_limit(self._build_config(session_id)),
+                config=with_recursion_limit(self._build_config(session_id), self.settings),
                 context=context,
             )
         except GuardrailBlockedError as e:
@@ -547,7 +553,7 @@ class AgentService:
         try:
             await self.triage_graph.ainvoke(
                 {"messages": [HumanMessage(content=text)]},
-                config=with_recursion_limit(self._build_config(session_id)),
+                config=with_recursion_limit(self._build_config(session_id), self.settings),
                 context=context,
             )
         except GuardrailBlockedError:
@@ -622,7 +628,7 @@ class AgentService:
         try:
             await self.answer_graph.ainvoke(
                 {"messages": [HumanMessage(content=text)]},
-                config=with_recursion_limit(self._build_config(session_id)),
+                config=with_recursion_limit(self._build_config(session_id), self.settings),
                 context=context,
             )
             trace_id: str | None = (
@@ -763,6 +769,7 @@ class AgentService:
             self.format_prompt,
             self.format_langfuse_prompt,
             session_id=session_id,
+            tags=self.langfuse_tags,
         )
 
     def _resolve_prompt(
@@ -811,12 +818,20 @@ class AgentService:
             TriageResult: The resolved category, action, reasoning, confidence, and
             extracted values.
 
-        Raises:
-            TriageError: If the loop finished without a routing outcome.
+        A loop that ends without routing maps to the same graceful no-category,
+        no-action outcome used for other deterministic agent failures.
         """
         categorization = context.categorization
         if categorization is None or context.action is None:
-            raise TriageError("The agent loop finished without a routing outcome", retryable=True)
+            return TriageResult(
+                user_text=user_text,
+                session_id=session_id,
+                category=self.no_category,
+                action=self.no_action,
+                reasoning=MISSING_ROUTING_REASONING,
+                confidence=1.0,
+                extracted_values=None,
+            )
         return TriageResult(
             user_text=user_text,
             session_id=session_id,
