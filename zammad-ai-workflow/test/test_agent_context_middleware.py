@@ -9,7 +9,7 @@ from langchain_core.documents import Document
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages.utils import count_tokens_approximately
 
-from app.answer.middleware import (
+from app.agent.context_middleware import (
     KB_CONTEXT_TRUNCATED,
     KnowledgebaseQuery,
     build_context_trimming_middleware,

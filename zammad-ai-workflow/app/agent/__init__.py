@@ -1,6 +1,7 @@
 """Agent module for Zammad AI, hosting the agentic loop that replaces the fixed triage → answer pipeline."""
 
 from .context import AgentContext
+from .context_middleware import build_context_trimming_middleware, build_kb_context, build_knowledgebase_middleware
 from .graph import (
     AgentGraphState,
     AnswerJudge,
@@ -31,6 +32,9 @@ __all__: list[str] = [
     "TicketCategorizer",
     "build_agent_graph",
     "build_agent_loop",
+    "build_context_trimming_middleware",
+    "build_kb_context",
+    "build_knowledgebase_middleware",
     "build_loop_exit_middleware",
     "build_route_tool",
     "build_submit_gate_middleware",

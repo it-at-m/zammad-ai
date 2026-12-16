@@ -33,7 +33,7 @@ Contract:
   into the loop subgraph. The judge node maps an unsubmitted exhausted run to the
   `NoAnswerPossible` path.
 - `knowledgebase_context` is seeded once at graph entry by the `build_kb_context`
-  helper exported from `app.answer.middleware`; the knowledge-base middleware then
+  helper from `app.agent.context_middleware`; the knowledge-base middleware then
   skips its own query generation.
 """
 

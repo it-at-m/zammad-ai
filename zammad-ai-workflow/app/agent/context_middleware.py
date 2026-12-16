@@ -1,4 +1,4 @@
-"""LangGraph middleware for injecting knowledge-base context and trimming model context."""
+"""Context middleware for the agentic loop: knowledge-base injection and context trimming."""
 
 from __future__ import annotations
 
@@ -14,12 +14,11 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from pydantic import BaseModel, Field, ValidationError
 from qdrant_client.models import Filter, IsEmptyCondition, PayloadField
 
+from app.answer.multiquery_helper import build_queries, search_documents_across_queries
 from app.settings import MultiQuerySettings
 from app.utils.logging import getLogger
 
-from .multiquery_helper import _build_queries, _search_documents_across_queries
-
-logger: Logger = getLogger("zammad-ai.answer.middleware")
+logger: Logger = getLogger("zammad-ai.agent.context_middleware")
 
 KB_CONTEXT_HEADER = "Knowledge-base context"
 KB_CONTEXT_EMPTY = "No relevant knowledge-base documents were found for this request."
@@ -88,8 +87,8 @@ async def build_kb_context(runtime: Any, query_model: BaseChatModel, messages: S
 
     Generates a search query from the conversation, retrieves matching documents
     from the runtime's Qdrant knowledge-base client, and renders them as a
-    formatted context block. Exported for the agentic pipeline, which seeds the
-    knowledge-base context once at graph entry so the knowledge-base middleware
+    formatted context block. Exported for the graph's `kb_seed` node, which seeds
+    the knowledge-base context once at entry so the knowledge-base middleware
     skips its own query generation.
 
     Parameters:
@@ -123,12 +122,12 @@ async def build_kb_context(runtime: Any, query_model: BaseChatModel, messages: S
         and multi_query_settings.enabled
         and vectorstore is not None
     ):
-        queries = await _build_queries(query, multi_query_retriever, multi_query_settings)
+        queries = await build_queries(query, multi_query_retriever, multi_query_settings)
         if len(queries) > 1:
             qdrant_settings = getattr(qdrant_client, "qdrant_settings", None)
             retrieval_num_documents = getattr(qdrant_settings, "retrieval_num_documents", 5)
             search_filter = Filter(must=[IsEmptyCondition(is_empty=PayloadField(key="metadata.law_id"))])
-            documents_with_scores = await _search_documents_across_queries(
+            documents_with_scores = await search_documents_across_queries(
                 vectorstore=vectorstore,
                 retrieval_num_documents=retrieval_num_documents,
                 queries=queries,

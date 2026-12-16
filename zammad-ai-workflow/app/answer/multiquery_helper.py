@@ -47,11 +47,23 @@ def _deduplicate_queries(queries: list[str]) -> list[str]:
     return unique_queries
 
 
-async def _build_queries(
+async def build_queries(
     query: str,
     multi_query_retriever: MultiQueryRetriever | None,
     multi_query_settings: MultiQuerySettings | None,
 ) -> list[str]:
+    """Expand a query into semantically similar variants for multi-query retrieval.
+
+    Args:
+        query: The original search query.
+        multi_query_retriever: Retriever used to generate query variants; None
+            or disabled settings return the original query only.
+        multi_query_settings: Multi-query expansion settings.
+
+    Returns:
+        list[str]: Deduplicated queries including the original (when configured);
+            falls back to the single original query when generation fails.
+    """
     if multi_query_retriever is None or multi_query_settings is None or not multi_query_settings.enabled:
         return [query]
 
@@ -66,7 +78,7 @@ async def _build_queries(
         return [query]
 
 
-async def _search_documents_across_queries(
+async def search_documents_across_queries(
     vectorstore: QdrantVectorStore,
     retrieval_num_documents: int,
     queries: list[str],
@@ -74,6 +86,24 @@ async def _search_documents_across_queries(
     offset: int,
     search_filter: Filter | None,
 ) -> list[tuple[Document, float]]:
+    """Search a vector store across several queries and merge the results by best score.
+
+    Each query is searched independently; duplicates are deduplicated by document
+    identity and the best relevance score wins, with earlier queries breaking ties.
+
+    Args:
+        vectorstore: Vector store searched for each query.
+        retrieval_num_documents: Minimum per-query fetch width used when the
+            requested page is smaller.
+        queries: Expanded queries to search.
+        k: Number of documents to return.
+        offset: Number of top results to skip before collecting documents.
+        search_filter: Optional Qdrant filter applied to every query.
+
+    Returns:
+        list[tuple[Document, float]]: Deduplicated documents with their best
+            relevance score, ordered by score.
+    """
     best_matches: dict[str, tuple[Document, float, int]] = {}
     per_query_k = max(k + offset, retrieval_num_documents)
     for query_index, current_query in enumerate(queries):

@@ -38,6 +38,7 @@ from langchain_core.runnables import RunnableConfig
 from langfuse.model import PromptClient
 
 from app.agent.context import AgentContext
+from app.agent.context_middleware import build_kb_context
 from app.agent.graph import build_agent_graph, build_agent_loop, build_triage_graph, no_action_answer
 from app.agent.prompts import ConfiguredRoutingPromptAssembler
 from app.agent.retrieval import build_law_tool, search_dlf, search_knowledgebase
@@ -47,7 +48,6 @@ from app.answer.dlf import DLFClient
 from app.answer.formatting import format_answer
 from app.answer.judge import JudgeHandler
 from app.answer.knowledgebase import QdrantKBClient
-from app.answer.middleware import build_kb_context
 from app.errors import (
     ActionExecutionError,
     AnswerError,

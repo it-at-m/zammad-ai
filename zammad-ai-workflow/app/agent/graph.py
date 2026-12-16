@@ -8,8 +8,8 @@ with deterministic nodes:
   when the input is blocked, so the ActionService blocked-answer handling keeps
   working unchanged.
 - `kb_seed` seeds the knowledge-base context once at entry through the injected
-  builder (in production `build_kb_context` from `app.answer.middleware`), so the
-  loop's knowledge-base middleware skips its own query generation.
+  builder (in production `build_kb_context` from `app.agent.context_middleware`), so
+  the loop's knowledge-base middleware skips its own query generation.
 - `agent_loop` is the `create_agent` loop built by `build_agent_loop`, embedded as
   a subgraph node; its submit gate, deterministic loop exit, and turn budget end
   the run independently of model behavior.
@@ -49,16 +49,16 @@ from langgraph.types import Command
 from typing_extensions import TypedDict
 
 from app.agent.context import AgentContext
-from app.agent.middleware import (
-    build_loop_exit_middleware,
-    build_submit_gate_middleware,
-    build_turn_budget_middleware,
-)
-from app.answer.middleware import (
+from app.agent.context_middleware import (
     KB_CONTEXT_EMPTY,
     KB_CONTEXT_HEADER,
     build_context_trimming_middleware,
     build_knowledgebase_middleware,
+)
+from app.agent.middleware import (
+    build_loop_exit_middleware,
+    build_submit_gate_middleware,
+    build_turn_budget_middleware,
 )
 from app.errors import (
     ActionExecutionError,
