@@ -27,7 +27,7 @@ from app.settings import (
 )
 from app.settings.triage import Action, ActionRule, ActionTypes, Category, StringTriagePrompts
 from app.settings.usecase import UseCaseMatch, UseCaseSettings
-from test.fakes import FakeGenAIHandler, FakeLangfuseClient, FakeZammadClient
+from test.fakes import FakeGenAIHandler, FakeLangfuseClient
 
 _TEST_ENV_DEFAULTS: dict[str, str] = {
     "ZAMMAD_AI_MODE": "unittest",
@@ -172,19 +172,6 @@ def cleanup_log_config_cache() -> Generator[None, None, None]:
     reset_logging_state()
     yield
     reset_logging_state()
-
-
-@pytest.fixture(autouse=True)
-def cleanup_triage_singleton() -> Generator[None, None, None]:
-    """Reset the shared triage singleton before and after each test to prevent state leakage.
-
-    This fixture sets app.triage.triage._service to None before yielding and again after the test completes.
-    """
-    import app.triage.triage as triage_module
-
-    triage_module._service = None
-    yield
-    triage_module._service = None
 
 
 @pytest.fixture(autouse=True)
@@ -344,21 +331,6 @@ def fake_genai_handler() -> FakeGenAIHandler:
         genai_settings=GenAIOpenAISettings(),
         prompts=DEFAULT_GENAI_PROMPTS,
     )
-
-
-@pytest.fixture
-def fake_zammad_client(settings_factory: Callable[..., ZammadAISettings]) -> FakeZammadClient:
-    """Create a FakeZammadClient configured with Zammad API settings from test settings.
-
-    Parameters:
-        settings_factory (Callable[..., ZammadAISettings]): Factory that produces a ZammadAISettings instance; the returned settings' `zammad` attribute is used to configure the fake client.
-
-    Returns:
-        FakeZammadClient: A fake Zammad API client configured with `settings.zammad`.
-    """
-    settings = settings_factory()
-    assert isinstance(settings.zammad, ZammadAPISettings)
-    return FakeZammadClient(settings=settings.zammad)
 
 
 class _ApiActionStub:
