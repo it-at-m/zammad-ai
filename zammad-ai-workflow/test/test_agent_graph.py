@@ -207,7 +207,9 @@ async def test_graph_happy_path_ai_answer_formats_and_publishes() -> None:
     )
     context = make_context()
 
-    await graph.ainvoke({"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context)
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context
+    )
 
     stored = context.submitted_answer
     assert isinstance(stored, AnswerCandidate)
@@ -222,6 +224,11 @@ async def test_graph_happy_path_ai_answer_formats_and_publishes() -> None:
     assert context.knowledgebase_context == "KB CONTEXT"
     assert context.agent_turns == 2
     assert model.calls == [1, 2]
+    assert result["input_guardrails"] == "passed"
+    assert result["kb_seed"] == "KB CONTEXT"
+    assert result["judge_outcome"] == "judgment passed"
+    assert result["formatted_answer"] == f"AI DISCLAIMER\n\nFORMATTED: {VALID_RESPONSE}"
+    assert result["response_guardrails"] == "passed"
 
 
 @pytest.mark.asyncio
@@ -239,7 +246,9 @@ async def test_graph_no_action_synthesizes_no_answer_deterministically() -> None
     )
     context = make_context()
 
-    await graph.ainvoke({"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context)
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context
+    )
 
     stored = context.submitted_answer
     assert isinstance(stored, NoAnswerPossible)
@@ -250,6 +259,9 @@ async def test_graph_no_action_synthesizes_no_answer_deterministically() -> None
     assert guardrails.response_calls == []
     assert model.calls == [1]
     assert context.agent_turns == 1
+    assert result["judge_outcome"].startswith("resolved NoAction action")
+    assert result["formatted_answer"] == "skipped: payload is NoAnswerPossible, not an AnswerCandidate"
+    assert result["response_guardrails"] == "skipped: payload is NoAnswerPossible, not an AnswerCandidate"
 
 
 @pytest.mark.asyncio
@@ -366,6 +378,7 @@ async def test_graph_judge_failure_repairs_with_full_history() -> None:
     assert stored.response == f"FORMATTED: {second_response}"
     assert stored.auto_publish is True
     assert result["repairs_used"] == 1
+    assert result["judge_outcome"] == "judgment passed"
     repair_messages = [
         message
         for message in result["messages"]
@@ -415,7 +428,9 @@ async def test_graph_judge_exhaustion_disables_auto_publish() -> None:
     )
     context = make_context()
 
-    await graph.ainvoke({"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context)
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context
+    )
 
     stored = context.submitted_answer
     assert isinstance(stored, AnswerCandidate)
@@ -424,6 +439,7 @@ async def test_graph_judge_exhaustion_disables_auto_publish() -> None:
     assert len(judge.calls) == 2
     assert len(format_calls) == 1
     assert len(guardrails.response_calls) == 1
+    assert result["judge_outcome"] == "judgment failed; 1 repairs exhausted; auto-publish disabled"
 
 
 @pytest.mark.asyncio
@@ -523,7 +539,9 @@ async def test_graph_turn_budget_exhaustion_maps_to_no_answer() -> None:
     )
     context = make_context()
 
-    await graph.ainvoke({"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context)
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content="Bitte helfen")]}, config=GRAPH_CONFIG, context=context
+    )
 
     stored = context.submitted_answer
     assert isinstance(stored, NoAnswerPossible)
@@ -533,6 +551,7 @@ async def test_graph_turn_budget_exhaustion_maps_to_no_answer() -> None:
     assert context.agent_turns == 2
     assert judge.calls == []
     assert format_calls == []
+    assert result["judge_outcome"].startswith("no submission; No answer was generated because the agent turn budget")
 
 
 @pytest.mark.asyncio
