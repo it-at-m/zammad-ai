@@ -46,6 +46,7 @@ class GenAIHandler:
         genai_settings: GenAIProviderSettings,
         prompts: dict[str, str],
         categories_langfuse_prompt: PromptClient | None = None,
+        langfuse_client: LangfuseClient | None = None,
         tags: list[str] | None = None,
     ) -> None:
         """Initialize model configuration and durable operation chains.
@@ -56,6 +57,9 @@ class GenAIHandler:
             prompts: Mapping of prompt keys to prompt template strings.
             categories_langfuse_prompt: Optional Langfuse prompt reference used to
                 link the categorization generation to a prompt version in Langfuse.
+            langfuse_client: Optional shared Langfuse client used for tracing. When
+                None, no callbacks are attached to the chains and invocations are
+                not traced.
             tags: Optional tags applied to every Langfuse trace created by this
                 handler, for example the usecase name to make traces filterable
                 by usecase in Langfuse.
@@ -64,9 +68,8 @@ class GenAIHandler:
             ValueError: If prompts are missing/empty or the configured SDK is
                 not supported.
         """
-        # TODO: Refactor langfuse client as optional argument, if not passed there is no tracing and no handler is passed to the chains
-        self.langfuse_client = LangfuseClient(tags=tags)
-        self.tags: list[str] = self.langfuse_client.tags
+        self.langfuse_client: LangfuseClient | None = langfuse_client
+        self.tags: list[str] = [tag for tag in (tags or []) if tag]
         self.categories_langfuse_prompt = categories_langfuse_prompt
 
         # Validate that prompts are properly configured
@@ -334,13 +337,16 @@ class GenAIHandler:
 
         Returns:
             Tuple of resolved session id and LangChain runnable configuration.
+            Without an injected Langfuse client the config carries no callbacks,
+            so the invocation is not traced.
         """
         resolved_session_id: str | None = session_id.strip() if session_id is not None else None
         if not resolved_session_id:
             resolved_session_id = generate_session_id()
 
-        config: RunnableConfig = self.langfuse_client.build_config(
-            session_id=resolved_session_id,
-            run_name=run_name,
+        if self.langfuse_client is None:
+            return resolved_session_id, RunnableConfig()
+        return (
+            resolved_session_id,
+            self.langfuse_client.build_config(session_id=resolved_session_id, run_name=run_name),
         )
-        return resolved_session_id, config

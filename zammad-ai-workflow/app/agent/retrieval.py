@@ -1,17 +1,12 @@
-"""LangChain agent wiring for answer generation."""
+"""Retrieval tools for the agentic loop: knowledge base, DLF website, and indexed laws."""
 
 from logging import Logger
 
 from langchain.tools import BaseTool, ToolException, ToolRuntime, tool
 from langchain_core.documents import Document
-from pydantic import BaseModel, Field
 
-from app.settings.answer import LawToolSettings
-from app.utils.laws import build_law_tool_name
-from app.utils.logging import getLogger
-
-from .dlf import DLFClient, DLFDocument, DLFError, SearchDLFInput
-from .knowledgebase import (
+from app.answer.dlf import DLFClient, DLFDocument, DLFError, SearchDLFInput
+from app.answer.knowledgebase import (
     KBDocument,
     LawDocument,
     QdrantKBClient,
@@ -19,21 +14,13 @@ from .knowledgebase import (
     RetrieveDocumentsKBOutput,
     SearchQdrantKBInput,
 )
+from app.settings.answer import LawToolSettings
+from app.utils.laws import build_law_tool_name
+from app.utils.logging import getLogger
 
-logger: Logger = getLogger("zammad-ai.answer.agent")
+from .context import AgentContext
 
-
-class AgentContext(BaseModel):
-    """Runtime context passed into the answer agent tools."""
-
-    qdrant_kb_client: QdrantKBClient
-    dlf_client: DLFClient | None
-    knowledgebase_context: str | None = None
-    searched_laws: set[str] = Field(default_factory=set)
-
-    model_config = {
-        "arbitrary_types_allowed": True,  # Allow arbitrary types like QdrantKBClient and DLFClient
-    }
+logger: Logger = getLogger("zammad-ai.agent.retrieval")
 
 
 def _enable_expected_tool_failures(tool: BaseTool) -> BaseTool:

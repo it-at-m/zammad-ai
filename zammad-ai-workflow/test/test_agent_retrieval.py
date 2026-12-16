@@ -1,4 +1,4 @@
-"""Tests for the shared answer retrieval tools."""
+"""Tests for the agentic loop's retrieval tools."""
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 from langchain_core.documents import Document
 
-from app.answer.agent import search_knowledgebase
+from app.agent.retrieval import search_knowledgebase
 from app.answer.knowledgebase import KBDocument
 
 

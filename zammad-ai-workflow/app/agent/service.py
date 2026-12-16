@@ -22,7 +22,7 @@ ActionService blocked-answer handling keep working:
   for input blocks, a `NoAnswerPossible` payload for blocked responses), so
   ActionService posts the no-answer internal note through its regular no-answer
   branch and Kafka/polling classification is unaffected.
-- `AnswerServiceError`: answer loop failures; retryable, so it maps to NACK_RETRY.
+- `AnswerError`: answer loop failures; retryable, so it maps to NACK_RETRY.
 
 Unexpected non-AppError exceptions are wrapped into typed AppErrors by the
 implementation, exactly as the dissolved services do today.
@@ -40,9 +40,9 @@ from langfuse.model import PromptClient
 from app.agent.context import AgentContext
 from app.agent.graph import _no_action_answer, build_agent_graph, build_agent_loop, build_triage_graph
 from app.agent.prompts import ConfiguredRoutingPromptAssembler
+from app.agent.retrieval import _enable_expected_tool_failures, build_law_tool, search_dlf, search_knowledgebase
 from app.agent.routing import RuleActionResolver, build_route_tool
 from app.agent.tools import build_submit_tools
-from app.answer.agent import _enable_expected_tool_failures, build_law_tool, search_dlf, search_knowledgebase
 from app.answer.dlf import DLFClient
 from app.answer.judge import JudgeHandler
 from app.answer.knowledgebase import QdrantKBClient
@@ -52,7 +52,7 @@ from app.answer.knowledgebase import QdrantKBClient
 from app.answer.middleware import _format_answer, build_kb_context
 from app.errors import (
     ActionExecutionError,
-    AnswerServiceError,
+    AnswerError,
     AppError,
     GuardrailBlockedError,
     TriageError,
@@ -145,7 +145,7 @@ class AgentService:
         Raises:
             ValueError: If triage settings are missing or the Zammad settings type is
                 unsupported.
-            AnswerServiceError: If an answer-side prompt cannot be fetched from Langfuse.
+            AnswerError: If an answer-side prompt cannot be fetched from Langfuse.
         """
         triage = settings.triage
         if triage is None:
@@ -180,6 +180,7 @@ class AgentService:
             genai_settings=settings.genai,
             prompts=self._build_genai_prompts(settings),
             categories_langfuse_prompt=self.routing_prompts.langfuse_prompt,
+            langfuse_client=self.langfuse_client,
             tags=self.langfuse_tags,
         )
         actions_by_name = {action.name: action for action in triage.actions}
@@ -315,7 +316,7 @@ class AgentService:
                 carrying the last confidence.
             TriageError: Routing failed (GenAI, Zammad, guardrail evaluation failure);
                 the retryable flag is preserved.
-            AnswerServiceError: The answer loop failed; retryable.
+            AnswerError: The answer loop failed; retryable.
 
         Note:
             Guardrail blocks do not raise: a blocked input yields the no-category
@@ -421,7 +422,7 @@ class AgentService:
                 carrying the last confidence.
             TriageError: Routing failed (GenAI, guardrail evaluation failure); the
                 retryable flag is preserved.
-            AnswerServiceError: The answer loop failed; retryable.
+            AnswerError: The answer loop failed; retryable.
 
         Note:
             Guardrail blocks do not raise: they map to the legacy no-answer outcome
@@ -611,7 +612,7 @@ class AgentService:
         Raises:
             ActionExecutionError: If no action is found with the given name.
             GuardrailBlockedError: Input or generated response blocked by guardrails.
-            AnswerServiceError: The answer loop failed; retryable.
+            AnswerError: The answer loop failed; retryable.
         """
         if len(text) > self.max_user_text_length:
             logger.warning(
@@ -648,13 +649,13 @@ class AgentService:
             )
             payload = context.submitted_answer
             if payload is None:
-                raise AnswerServiceError("The agent loop finished without an answer payload", retryable=True)
+                raise AnswerError("The agent loop finished without an answer payload", retryable=True)
             return AnswerResult(response=payload, trace_id=trace_id)
         except AppError:
             raise
         except Exception as e:
             logger.error("Answer run failed.", exc_info=True)
-            raise AnswerServiceError("Answer run failed", retryable=True) from e
+            raise AnswerError("Answer run failed", retryable=True) from e
 
     def get_prompt_versions(self) -> dict[str, int | None]:
         """Return a dictionary mapping prompt names to their Langfuse version numbers.
@@ -761,10 +762,9 @@ class AgentService:
     ) -> tuple[str, int | None, PromptClient | None]:
         """Resolve a prompt from settings, a file, or Langfuse.
 
-        Mirrors the legacy `AnswerService._resolve_prompt`: Langfuse sources require
-        enabled Langfuse settings, fetch failures map to a retryable
-        `AnswerServiceError`, and templates with Jinja2 syntax are rendered with the
-        merged answer and judge contexts.
+        Langfuse sources require enabled Langfuse settings, fetch failures map to a
+        retryable `AnswerError`, and templates with Jinja2 syntax are rendered with
+        the merged answer and judge contexts.
 
         Parameters:
             prompt_config (PromptSourceConfig): The configured prompt source.
@@ -775,7 +775,7 @@ class AgentService:
             version (or None), and the Langfuse prompt reference (or None).
 
         Raises:
-            AnswerServiceError: If a Langfuse prompt source cannot be fetched.
+            AnswerError: If a Langfuse prompt source cannot be fetched.
             ValueError: If the prompt source type is unsupported.
         """
         resolved = resolve_prompt_config(prompt_config, langfuse_client=self.langfuse_client)
