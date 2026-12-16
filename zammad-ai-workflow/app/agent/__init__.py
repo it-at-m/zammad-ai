@@ -11,7 +11,7 @@ from .graph import (
 )
 from .middleware import build_loop_exit_middleware, build_submit_gate_middleware, build_turn_budget_middleware
 from .prompts import RoutingPromptAssembler, RoutingPrompts
-from .routing import ROUTE_TOOL_NAME, ActionRuleResolver, TicketCategorizer, build_route_tool
+from .routing import ROUTE_TOOL_NAME, ActionRuleResolver, RuleActionResolver, TicketCategorizer, build_route_tool
 from .service import AgentService, PipelineResult
 from .tools import SUBMIT_TOOL_NAMES, build_submit_tools
 
@@ -26,6 +26,7 @@ __all__: list[str] = [
     "ROUTE_TOOL_NAME",
     "RoutingPromptAssembler",
     "RoutingPrompts",
+    "RuleActionResolver",
     "SUBMIT_TOOL_NAMES",
     "TicketCategorizer",
     "build_agent_graph",
