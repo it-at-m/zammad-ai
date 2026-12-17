@@ -151,6 +151,12 @@ class QdrantKBClient:
                     model=genai_settings.embedding_model,
                     dimensions=qdrant_settings.vector_dimension,
                     max_retries=genai_settings.max_retries,
+                    # langchain-openai tokenizes inputs with tiktoken (cl100k fallback for
+                    # custom model names) and sends token-ID arrays by default. vLLM decodes
+                    # those IDs with the served model's tokenizer, which corrupts the text
+                    # for non-OpenAI embedding models and renders dense vectors meaningless.
+                    # Send raw text instead.
+                    check_embedding_ctx_length=False,
                 )
             case _:
                 self.logger.error(f"Unsupported GenAI SDK '{genai_settings.sdk}' for embeddings")
