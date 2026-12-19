@@ -8,39 +8,13 @@ import httpx
 
 from app.settings import ZammadAISettings
 from app.settings.genai import GenAIProviderSettings
-from app.utils.logging import getLogger
+from app.utils.logging import getLogger, usecase_logging
 
 logger = getLogger("zammad-ai.frontend")
 
 FrontendResult = tuple[str, str, str, str, str, str]
 
 API_BASE_URL = "http://localhost:8080"
-EXAMPLE_PAYLOADS: list[tuple[str, str]] = [
-    (
-        "MA_beantwortet",
-        "Guten Tag, unter folgendem Link finden Sie alle Informationen rund um den internationalen Führerschein: Dort können Sie auch direkt online einen Antrag stellen. Alternativ können Sie einen Termin vereinbaren und sich den internationalen Führerschein Vorort ausstellen lassen: Mit freundlichen Grüßen",
-    ),
-    (
-        "Fragen",
-        "Sehr geehrte Damen und Herren, wie im Anhang zu sehen ist habe ich eine Bestätigung der bestandenen Praxisprüfung erhalten, mit der ich aber anscheinend noch nicht fahren darf. Muss ich für die Prüfungsbescheinigung für begleitetes Fahren ein Termin ausmachen, weil alle anderen haben diese Bescheinigung eigentlich am Tag ihrer Prüfung direkt erhalten. Mit freundlichen Grüssen Straße",
-    ),
-    (
-        "Terminanfrage",
-        "Sehr geehrten Damen und Herren ich möchte gerne einen Termin für den umtausch meiner Führerschein. Mit freundichen Grüßen",
-    ),
-    (
-        "Anfrage_Bearbeitungsstand",
-        "Sehr geehrte Damen und Herren, bis wann ist denn mit der Bearbeitung des Umtausches zu rechnen? Ich würde gern im kommenden Urlaub einen gültigen Führerschein bei mir haben. Danke und freundliche Grüße",
-    ),
-    (
-        "Zuordnung nicht möglich",
-        'Hallo, Ihre EMail mit dem Betreff "Führerschein" konnte leider nicht an einen oder mehrere Empfänger zugestellt werden. Die Nachricht hatte eine Größe von 14.99 MB, wir akzeptieren jedoch nur EMails mit einer Größe von bis zu 10 MB. Bitte reduzieren Sie die Größe Ihrer Nachricht und versuchen Sie es erneut. Vielen Dank für Ihr Verständnis. Mit freundlichen Grüßen Postmaster von dbszammad.muenchen.de',
-    ),
-    (
-        "Nachreichung",
-        "Hallo wie telefonisch vereinbart sende ich Ihnen die Bestätigung des Zertifikates zu. Zu dem wollte ich mich nochmals entschuldigen mich so spät gemeldet zu haben da meine aktuelle Lebenssituation nicht auf dem graden weg ist. Aktuell wohne ich nichtmehr bei meinen eltern sondern übernachte bei meiner Freundin. Ich hoffe das ich mein Zertifikat schnellst möglich bekomme und ihnen das direkt zu senden kann. Denn der Führerschein ist lebensnotwendig für mich. Mit freundlichen Grüßen",
-    ),
-]
 
 
 def _empty_result(message: str = "") -> FrontendResult:
@@ -103,7 +77,7 @@ async def _request_json(
     return data
 
 
-async def _fetch_prompt_versions(api_base_url: str) -> dict[str, int | None]:
+async def _fetch_prompt_versions(api_base_url: str) -> dict[str, object]:
     """Fetch prompt versions from the backend status endpoint."""
     url = f"{api_base_url}/api/v1/prompt_versions"
     async with httpx.AsyncClient(timeout=5.0) as client:
@@ -117,7 +91,12 @@ async def _fetch_prompt_versions(api_base_url: str) -> dict[str, int | None]:
 
 
 async def process_ticket(
-    text: str, *, api_base_url: str, timeout_seconds: float, api_key: dict[str, str]
+    text: str,
+    *,
+    api_base_url: str,
+    timeout_seconds: float,
+    api_key: dict[str, str],
+    usecase: str | None = None,
 ) -> FrontendResult:
     """Process ticket text through triage and, if the triage action indicates, request an AI-generated answer.
 
@@ -146,76 +125,110 @@ async def process_ticket(
     triage_url = f"{api_base_url}/api/v1/triage"
     answer_url = f"{api_base_url}/api/v1/answer"
 
-    async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-        try:
-            triage_data = await _request_json(client=client, url=triage_url, payload={"text": text}, headers=api_key)
-        except httpx.ConnectError:
-            raise gr.Error(f"Verbindungsfehler: Backend läuft nicht auf {api_base_url}")
-        except httpx.TimeoutException:
-            raise gr.Error("Timeout: Triage dauert zu lange")
-        except httpx.HTTPStatusError as e:
-            raise gr.Error(f"HTTP-Fehler {e.response.status_code}: {e.response.text}")
-        except Exception as e:
-            logger.error("Failed to process triage request.", exc_info=True, extra={"exception_type": type(e).__name__})
-            raise gr.Error("Fehler bei Triage")
+    with usecase_logging(usecase):
+        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            try:
+                triage_payload: dict[str, Any] = {"text": text}
+                if usecase:
+                    triage_payload["usecase"] = usecase
+                triage_data = await _request_json(
+                    client=client, url=triage_url, payload=triage_payload, headers=api_key
+                )
+            except httpx.ConnectError:
+                raise gr.Error(f"Verbindungsfehler: Backend läuft nicht auf {api_base_url}")
+            except httpx.TimeoutException:
+                raise gr.Error("Timeout: Triage dauert zu lange")
+            except httpx.HTTPStatusError as e:
+                raise gr.Error(f"HTTP-Fehler {e.response.status_code}: {e.response.text}")
+            except Exception as e:
+                logger.error(
+                    "Failed to process triage request.", exc_info=True, extra={"exception_type": type(e).__name__}
+                )
+                raise gr.Error("Fehler bei Triage")
 
-        triage_result = triage_data.get("triage", {})
-        session_id = triage_data.get("id")
+            triage_result = triage_data.get("triage", {})
+            session_id = triage_data.get("session_id")
 
-        category = triage_result.get("category", {}).get("name", "Unbekannt")
-        action = str(triage_result.get("action", {}).get("name", "Unbekannt"))
-        reasoning = triage_result.get("reasoning", "")
-        try:
-            confidence = float(triage_result.get("confidence", 0.0))
-        except TypeError, ValueError:
-            confidence = 0.0
+            category = triage_result.get("category", {}).get("name", "Unbekannt")
+            action = str(triage_result.get("action", {}).get("name", "Unbekannt"))
+            reasoning = triage_result.get("reasoning", "")
+            try:
+                confidence = float(triage_result.get("confidence", 0.0))
+            except TypeError, ValueError:
+                confidence = 0.0
 
-        answer = "No answer generated."
-        answer_documents = "No supporting documents."
+            answer = "No answer generated."
+            answer_documents = "No supporting documents."
 
-        try:
-            answer_data = await _request_json(
-                client=client,
-                url=answer_url,
-                payload={
-                    "text": text,
-                    "category": category,
-                    "session_id": session_id,
-                    "action": action,
-                },
-                headers=api_key,
-            )
-            answer = str(answer_data.get("response", ""))
-            answer = answer.replace("<br>", "\n").strip() if answer else "Keine Antwort generiert."
-            documents = answer_data.get("documents", [])
-            if isinstance(documents, list):
-                answer_documents = _format_documents(documents=documents)
-        except httpx.ConnectError:
-            gr.Warning(f"Verbindungsfehler bei Answer: Backend läuft nicht auf {api_base_url}")
-            answer = "Fehler bei Answer-Generierung"
-        except httpx.TimeoutException:
-            gr.Warning("Timeout: Answer-Generierung dauert zu lange")
-            answer = "Fehler bei Answer-Generierung"
-        except httpx.HTTPStatusError as e:
-            gr.Warning(f"HTTP-Fehler {e.response.status_code}: {e.response.text}")
-            answer = "Fehler bei Answer-Generierung"
-        except Exception as e:
-            logger.error("Failed to process answer request.", exc_info=True, extra={"exception_type": type(e).__name__})
-            gr.Warning("Fehler bei Answer-Generierung")
-            answer = "Fehler bei Answer-Generierung"
+            try:
+                answer_data = await _request_json(
+                    client=client,
+                    url=answer_url,
+                    payload={
+                        "text": text,
+                        "category": category,
+                        "session_id": session_id,
+                        "action": action,
+                        **({"usecase": usecase} if usecase else {}),
+                    },
+                    headers=api_key,
+                )
+                answer = str(answer_data.get("response", ""))
+                answer = answer.replace("<br>", "\n").strip() if answer else "Keine Antwort generiert."
+                documents = answer_data.get("documents", [])
+                if isinstance(documents, list):
+                    answer_documents = _format_documents(documents=documents)
+            except httpx.ConnectError:
+                gr.Warning(f"Verbindungsfehler bei Answer: Backend läuft nicht auf {api_base_url}")
+                answer = "Fehler bei Answer-Generierung"
+            except httpx.TimeoutException:
+                gr.Warning("Timeout: Answer-Generierung dauert zu lange")
+                answer = "Fehler bei Answer-Generierung"
+            except httpx.HTTPStatusError as e:
+                gr.Warning(f"HTTP-Fehler {e.response.status_code}: {e.response.text}")
+                answer = "Fehler bei Answer-Generierung"
+            except Exception as e:
+                logger.error(
+                    "Failed to process answer request.", exc_info=True, extra={"exception_type": type(e).__name__}
+                )
+                gr.Warning("Fehler bei Answer-Generierung")
+                answer = "Fehler bei Answer-Generierung"
 
     confidence_str = f"{confidence * 100:.1f}%"
     return category, action, reasoning, confidence_str, answer, answer_documents
 
 
+def _select_usecase_prompt_versions(
+    prompt_versions: dict[str, object] | None, usecase: str | None
+) -> dict[str, object]:
+    """Return the prompt version map for the selected usecase.
+
+    The backend serves a flat ``{prompt_name: version}`` map for a single usecase
+    runtime and a nested ``{usecase_name: {prompt_name: version}}`` map for multiple
+    runtimes. Nested maps are reduced to the selected usecase's entry, falling back
+    to the first configured usecase when no selection is available.
+    """
+    versions = prompt_versions or {}
+    if not versions or not all(isinstance(value, dict) for value in versions.values()):
+        return versions
+    if usecase is not None:
+        selected = versions.get(usecase)
+        if isinstance(selected, dict):
+            return selected
+    first_usecase_prompts = next(iter(versions.values()))
+    return first_usecase_prompts if isinstance(first_usecase_prompts, dict) else {}
+
+
 def _render_config_md(
     settings: ZammadAISettings,
-    prompt_versions: dict[str, int | None] | None = None,
+    prompt_versions: dict[str, object] | None = None,
     *,
     prompt_versions_loaded: bool = False,
+    usecase: str | None = None,
 ) -> str:
+    assert settings.triage is not None
     genai: GenAIProviderSettings = settings.genai
-    prompt_versions = prompt_versions or {}
+    prompt_versions = _select_usecase_prompt_versions(prompt_versions, usecase)
 
     triage_model: str = genai.triage_model or genai.chat_model
     answer_model: str = genai.answer_model or genai.chat_model
@@ -277,7 +290,9 @@ def _render_config_md(
     zammad = settings.zammad
     zammad_link = f"[{zammad.base_url}]({str(zammad.base_url).rstrip('/')}/#knowledge_base/{zammad.knowledge_base_id}/locale/de-de)"
 
+    usecase_header = [f"**Usecase**: `{usecase}`", ""] if usecase else []
     md_lines = [
+        *usecase_header,
         "**LLMs**",
         f"- Triage: `{triage_model}`",
         f"- Answer Agent: `{answer_model}`",
@@ -308,6 +323,7 @@ def _render_config_md(
 
 
 def _render_rules_preview(settings: ZammadAISettings, limit: int = 10) -> str:
+    assert settings.triage is not None
     rules = settings.triage.action_rules or []
     if not rules:
         return "(keine Regeln konfiguriert)"
@@ -320,10 +336,28 @@ def _render_rules_preview(settings: ZammadAISettings, limit: int = 10) -> str:
     return "\n".join(lines)
 
 
-def build_frontend(settings: ZammadAISettings) -> gr.Blocks:
-    """Build the Gradio frontend Blocks UI."""
+def build_frontend(
+    settings: ZammadAISettings,
+    usecase_settings: dict[str, ZammadAISettings] | None = None,
+) -> gr.Blocks:
+    """Build the Gradio frontend Blocks UI.
 
-    async def _process_ticket(text: str, api_key_value: str = "") -> FrontendResult:
+    Parameters:
+        settings (ZammadAISettings): Root application settings; used as the fallback
+            for usecases without dedicated settings.
+        usecase_settings (dict[str, ZammadAISettings] | None): Effective settings per
+            usecase name; drives what the System Info section displays for the
+            selected usecase.
+    """
+    configured_usecases = settings.usecases
+
+    def _settings_for(selected_usecase: str | None) -> ZammadAISettings:
+        """Return the effective settings for the selected usecase."""
+        if selected_usecase is not None and usecase_settings is not None:
+            return usecase_settings.get(selected_usecase, settings)
+        return settings
+
+    async def _process_ticket(text: str, selected_usecase: str, api_key_value: str = "") -> FrontendResult:
         """Process the given ticket text using the module's configured API base URL and the frontend's request timeout.
 
         Parameters:
@@ -345,6 +379,7 @@ def build_frontend(settings: ZammadAISettings) -> gr.Blocks:
                 api_base_url=API_BASE_URL,
                 timeout_seconds=settings.frontend.request_timeout_seconds,
                 api_key=api_key_dict,
+                usecase=selected_usecase,
             )
         except gr.Error as e:
             message = str(e) if str(e) else "Fehler bei der Verarbeitung"
@@ -355,13 +390,26 @@ def build_frontend(settings: ZammadAISettings) -> gr.Blocks:
             )
             return _ui_error_result(message="Unerwarteter Fehler bei der Verarbeitung")
 
-    async def _load_config_md() -> str:
+    async def _load_config_md(selected_usecase: str | None = None) -> tuple[str, str]:
+        """Render the System Info markdown for the selected usecase.
+
+        Fetches the prompt versions from the backend, picks the selected usecase's
+        entry, and renders the configuration and triage rules from that usecase's
+        effective settings.
+        """
         try:
             prompt_versions = await _fetch_prompt_versions(api_base_url=API_BASE_URL)
         except Exception:
             logger.warning("Failed to fetch prompt versions from backend.", exc_info=True)
             prompt_versions = {}
-        return _render_config_md(settings, prompt_versions=prompt_versions, prompt_versions_loaded=True)
+        active_settings = _settings_for(selected_usecase)
+        config_md = _render_config_md(
+            active_settings,
+            prompt_versions=prompt_versions,
+            prompt_versions_loaded=True,
+            usecase=selected_usecase,
+        )
+        return config_md, _render_rules_preview(active_settings)
 
     with gr.Blocks(title="Zammad AI Triage Demo") as frontend:
         gr.Markdown("# Zammad AI Triage & Answer Demo")
@@ -378,30 +426,31 @@ def build_frontend(settings: ZammadAISettings) -> gr.Blocks:
                 )
 
                 gr.Markdown("### Eingabe")
+                usecase_input = gr.Dropdown(
+                    label="Usecase",
+                    choices=[usecase.name for usecase in configured_usecases],
+                    value=configured_usecases[0].name,
+                    interactive=len(configured_usecases) > 1,
+                )
                 input_text = gr.Textbox(label="Ticket-Text", placeholder="Geben Sie hier Ihre Anfrage ein...", lines=10)
                 submit_btn = gr.Button("Absenden", variant="primary")
-
-                gr.Markdown("### Beispiele")
-                with gr.Row():
-                    for label, payload in EXAMPLE_PAYLOADS[:2]:
-                        gr.Button(label, size="sm").click(lambda text=payload: text, outputs=input_text)
-                with gr.Row():
-                    for label, payload in EXAMPLE_PAYLOADS[2:4]:
-                        gr.Button(label, size="sm").click(lambda text=payload: text, outputs=input_text)
-                with gr.Row():
-                    for label, payload in EXAMPLE_PAYLOADS[4:6]:
-                        gr.Button(label, size="sm").click(lambda text=payload: text, outputs=input_text)
 
                 # System / configuration info (collapsible, interactive)
                 gr.Markdown("### System Info")
 
                 # Initial components inside an accordion
+                default_usecase_name = configured_usecases[0].name
+                default_settings = _settings_for(default_usecase_name)
                 with gr.Accordion("System Info (Modelle, Prompts, Regeln, Index)", open=False):
-                    config_md = gr.Markdown(value=_render_config_md(settings, prompt_versions_loaded=False))
+                    config_md = gr.Markdown(
+                        value=_render_config_md(
+                            default_settings, prompt_versions_loaded=False, usecase=default_usecase_name
+                        )
+                    )
                     with gr.Row():
                         with gr.Column():
                             gr.Markdown("#### Triage Regeln")
-                            gr.Markdown(value=_render_rules_preview(settings))
+                            rules_md = gr.Markdown(value=_render_rules_preview(default_settings))
 
             with gr.Column():
                 gr.Markdown("### Ergebnisse")
@@ -421,8 +470,9 @@ def build_frontend(settings: ZammadAISettings) -> gr.Blocks:
             answer_documents_output,
         ]
 
-        submit_btn.click(fn=_process_ticket, inputs=[input_text, api_key_input], outputs=outputs)
-        input_text.submit(fn=_process_ticket, inputs=[input_text, api_key_input], outputs=outputs)
-        frontend.load(fn=_load_config_md, outputs=config_md)
+        submit_btn.click(fn=_process_ticket, inputs=[input_text, usecase_input, api_key_input], outputs=outputs)
+        input_text.submit(fn=_process_ticket, inputs=[input_text, usecase_input, api_key_input], outputs=outputs)
+        usecase_input.change(fn=_load_config_md, inputs=[usecase_input], outputs=[config_md, rules_md])
+        frontend.load(fn=_load_config_md, inputs=[usecase_input], outputs=[config_md, rules_md])
 
     return frontend
