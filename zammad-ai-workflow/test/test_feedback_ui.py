@@ -4,7 +4,9 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import gradio as gr
+import httpx
 import pytest
+from langfuse.api import LangfuseAPI
 
 from app.frontend.feedback_ui import (
     _load_feedback_trace,
@@ -120,38 +122,70 @@ def test_get_trace_io_passes_valid_trace_ids_through_unmodified() -> None:
     assert used_documents == ""
 
 
-def test_get_trace_io_encodes_malformed_trace_ids() -> None:
-    """Trace IDs must be percent-encoded so they cannot alter the API request path."""
+def _recording_langfuse_client(recorded_raw_paths: list[str]) -> LangfuseClient:
+    """Build a LangfuseClient whose API requests run through a recording transport.
 
-    class DummyTraceAPI:
-        def get(self, trace_id: str, fields: str) -> dict[str, str]:
-            assert trace_id == "..%2Fv2%2Fscores"
-            assert fields == "core,io"
-            return {"input": "Eine Anfrage", "output": "Eine Antwort"}
+    The transport records the raw request path (the wire format) and answers 404,
+    so tests can assert the final request path the pinned SDK actually sends.
+    """
 
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded_raw_paths.append(request.url.raw_path.decode())
+        return httpx.Response(404, json={"detail": "not found"})
+
+    api = LangfuseAPI(
+        base_url="https://langfuse.example",
+        httpx_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
     client = cast(Any, LangfuseClient.__new__(LangfuseClient))
-    setattr(client, "langfuse", SimpleNamespace(api=SimpleNamespace(trace=DummyTraceAPI())))
-
-    input_text, output_text, used_documents = client.get_trace_io(trace_id="../v2/scores")
-
-    assert input_text == "Eine Anfrage"
-    assert output_text == "Eine Antwort"
-    assert used_documents == ""
+    setattr(client, "langfuse", SimpleNamespace(api=api))
+    return client
 
 
-def test_has_score_encodes_malformed_trace_ids() -> None:
-    """Trace IDs must be percent-encoded so they cannot alter the API request path."""
+@pytest.mark.parametrize(
+    ("method_name", "kwargs", "expected_fields"),
+    [
+        ("get_trace_io", {}, "core%2Cio"),
+        ("has_score", {"score_name": "user-thumbs"}, "scores"),
+    ],
+)
+def test_trace_api_requests_send_encoded_trace_id(
+    method_name: str,
+    kwargs: dict[str, str],
+    expected_fields: str,
+) -> None:
+    """The final request path must contain the percent-encoded trace ID."""
+    recorded_raw_paths: list[str] = []
+    client = _recording_langfuse_client(recorded_raw_paths)
 
-    class DummyTraceAPI:
-        def get(self, trace_id: str, fields: str) -> dict[str, object]:
-            assert trace_id == "..%2Fv2%2Fscores"
-            assert fields == "scores"
-            return {"scores": [{"name": "user-thumbs"}]}
+    with pytest.raises(LangfuseError):
+        getattr(client, method_name)(trace_id="../v2/scores", **kwargs)
 
-    client = cast(Any, LangfuseClient.__new__(LangfuseClient))
-    setattr(client, "langfuse", SimpleNamespace(api=SimpleNamespace(trace=DummyTraceAPI())))
+    assert recorded_raw_paths == [f"/api/public/traces/..%2Fv2%2Fscores?fields={expected_fields}"]
+    assert "/api/public/v2/scores" not in recorded_raw_paths[0]
 
-    assert client.has_score(trace_id="../v2/scores", score_name="user-thumbs") is True
+
+@pytest.mark.parametrize("trace_id", ["", ".", ".."])
+@pytest.mark.parametrize(
+    ("method_name", "kwargs"),
+    [
+        ("get_trace_io", {}),
+        ("has_score", {"score_name": "user-thumbs"}),
+    ],
+)
+def test_trace_api_requests_reject_path_collapsing_trace_ids(
+    trace_id: str,
+    method_name: str,
+    kwargs: dict[str, str],
+) -> None:
+    """Dot segments and empty IDs would be normalized away and retarget the request."""
+    recorded_raw_paths: list[str] = []
+    client = _recording_langfuse_client(recorded_raw_paths)
+
+    with pytest.raises(LangfuseError):
+        getattr(client, method_name)(trace_id=trace_id, **kwargs)
+
+    assert recorded_raw_paths == []
 
 
 def test_resolve_feedback_request_rejects_blank_query_values(german_translations: dict[str, str]) -> None:
