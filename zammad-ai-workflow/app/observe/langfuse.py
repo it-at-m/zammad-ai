@@ -1,6 +1,7 @@
 """Langfuse client helpers for observability and prompt retrieval."""
 
 from logging import Logger
+from urllib.parse import quote
 from uuid import uuid4
 
 from langchain_core.runnables import RunnableConfig
@@ -18,6 +19,21 @@ class LangfuseError(Exception):
     """Raised when Langfuse client encounters an error."""
 
     pass
+
+
+def _encoded_trace_id(trace_id: str) -> str:
+    """Encode a trace ID for safe use as a Langfuse API request path segment.
+
+    ``quote`` percent-encodes every character that could alter the request path
+    (for example ``/``, ``?`` and ``#``), so the ID always stays a single path
+    segment. It leaves the dot segments ``.`` and ``..`` unchanged, though, and
+    the HTTP client normalizes those away, which silently retargets the request
+    (``..`` resolves to ``/api/public``); an empty ID collapses the path the
+    same way. Such values are therefore rejected.
+    """
+    if trace_id in {"", ".", ".."}:
+        raise LangfuseError(f"Trace {trace_id} not found")
+    return quote(trace_id, safe="")
 
 
 class LangfuseClient:
@@ -204,7 +220,7 @@ class LangfuseClient:
     def has_score(self, trace_id: str, score_name: str) -> bool:
         """Return True if a score with the given name already exists on the trace."""
         try:
-            trace = self.langfuse.api.trace.get(trace_id=trace_id, fields="scores")
+            trace = self.langfuse.api.trace.get(trace_id=_encoded_trace_id(trace_id), fields="scores")
             try:
                 data = trace.dict() if hasattr(trace, "dict") else dict(trace)
             except Exception:
@@ -230,7 +246,7 @@ class LangfuseClient:
         Returns a tuple (input, output, used_documents) where values may be None if not found.
         """
         try:
-            trace = self.langfuse.api.trace.get(trace_id=trace_id, fields="core,io")
+            trace = self.langfuse.api.trace.get(trace_id=_encoded_trace_id(trace_id), fields="core,io")
             try:
                 trace_dict = trace.dict() if hasattr(trace, "dict") else dict(trace)
             except Exception:

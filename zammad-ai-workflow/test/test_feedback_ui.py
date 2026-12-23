@@ -4,7 +4,9 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import gradio as gr
+import httpx
 import pytest
+from langfuse.api import LangfuseAPI
 
 from app.frontend.feedback_ui import (
     _load_feedback_trace,
@@ -17,6 +19,8 @@ from app.observe.langfuse import LangfuseClient, LangfuseError
 from app.settings import FrontendSettings
 from app.settings.frontend import FeedbackSettings
 from app.utils.token import compute_feedback_token
+
+TRACE_ID = "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d"
 
 
 def _make_request(query_params: dict[str, str], headers: dict[str, str] | None = None) -> gr.Request:
@@ -34,7 +38,7 @@ def german_translations() -> dict[str, str]:
 
 def test_resolve_feedback_request_uses_trace_id_query_param(german_translations: dict[str, str]) -> None:
     """Resolve the trace ID query parameter into feedback request context."""
-    request = _make_request({"trace_id": "trace-123", "key": "expected-key"})
+    request = _make_request({"trace_id": TRACE_ID, "key": "f" * 64})
 
     authorized, status, query_params = _resolve_feedback_request(
         request=request,
@@ -45,8 +49,8 @@ def test_resolve_feedback_request_uses_trace_id_query_param(german_translations:
     assert authorized is True
     assert status == ""
     assert query_params is not None
-    assert query_params.trace_id == "trace-123"
-    assert query_params.access_key == "expected-key"
+    assert query_params.trace_id == TRACE_ID
+    assert query_params.access_key == "f" * 64
 
 
 def test_get_trace_io_supports_static_answer_string_output() -> None:
@@ -99,9 +103,94 @@ def test_get_trace_io_supports_nested_answer_output() -> None:
     assert used_documents == "- [Dokument 1](https://example.com/doc1)\n"
 
 
+def test_get_trace_io_passes_valid_trace_ids_through_unmodified() -> None:
+    """Valid hex trace IDs must reach the Langfuse API unchanged."""
+
+    class DummyTraceAPI:
+        def get(self, trace_id: str, fields: str) -> dict[str, str]:
+            assert trace_id == TRACE_ID
+            assert fields == "core,io"
+            return {"input": "Eine Anfrage", "output": "Eine Antwort"}
+
+    client = cast(Any, LangfuseClient.__new__(LangfuseClient))
+    setattr(client, "langfuse", SimpleNamespace(api=SimpleNamespace(trace=DummyTraceAPI())))
+
+    input_text, output_text, used_documents = client.get_trace_io(trace_id=TRACE_ID)
+
+    assert input_text == "Eine Anfrage"
+    assert output_text == "Eine Antwort"
+    assert used_documents == ""
+
+
+def _recording_langfuse_client(recorded_raw_paths: list[str]) -> LangfuseClient:
+    """Build a LangfuseClient whose API requests run through a recording transport.
+
+    The transport records the raw request path (the wire format) and answers 404,
+    so tests can assert the final request path the pinned SDK actually sends.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded_raw_paths.append(request.url.raw_path.decode())
+        return httpx.Response(404, json={"detail": "not found"})
+
+    api = LangfuseAPI(
+        base_url="https://langfuse.example",
+        httpx_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    client = cast(Any, LangfuseClient.__new__(LangfuseClient))
+    setattr(client, "langfuse", SimpleNamespace(api=api))
+    return client
+
+
+@pytest.mark.parametrize(
+    ("method_name", "kwargs", "expected_fields"),
+    [
+        ("get_trace_io", {}, "core%2Cio"),
+        ("has_score", {"score_name": "user-thumbs"}, "scores"),
+    ],
+)
+def test_trace_api_requests_send_encoded_trace_id(
+    method_name: str,
+    kwargs: dict[str, str],
+    expected_fields: str,
+) -> None:
+    """The final request path must contain the percent-encoded trace ID."""
+    recorded_raw_paths: list[str] = []
+    client = _recording_langfuse_client(recorded_raw_paths)
+
+    with pytest.raises(LangfuseError):
+        getattr(client, method_name)(trace_id="../v2/scores", **kwargs)
+
+    assert recorded_raw_paths == [f"/api/public/traces/..%2Fv2%2Fscores?fields={expected_fields}"]
+    assert "/api/public/v2/scores" not in recorded_raw_paths[0]
+
+
+@pytest.mark.parametrize("trace_id", ["", ".", ".."])
+@pytest.mark.parametrize(
+    ("method_name", "kwargs"),
+    [
+        ("get_trace_io", {}),
+        ("has_score", {"score_name": "user-thumbs"}),
+    ],
+)
+def test_trace_api_requests_reject_path_collapsing_trace_ids(
+    trace_id: str,
+    method_name: str,
+    kwargs: dict[str, str],
+) -> None:
+    """Dot segments and empty IDs would be normalized away and retarget the request."""
+    recorded_raw_paths: list[str] = []
+    client = _recording_langfuse_client(recorded_raw_paths)
+
+    with pytest.raises(LangfuseError):
+        getattr(client, method_name)(trace_id=trace_id, **kwargs)
+
+    assert recorded_raw_paths == []
+
+
 def test_resolve_feedback_request_rejects_blank_query_values(german_translations: dict[str, str]) -> None:
     """Reject blank query parameter values before loading trace data."""
-    request = _make_request({"trace_id": "   ", "key": "expected-key"})
+    request = _make_request({"trace_id": "   ", "key": "f" * 64})
 
     authorized, status, query_params = _resolve_feedback_request(
         request=request,
@@ -114,6 +203,82 @@ def test_resolve_feedback_request_rejects_blank_query_values(german_translations
     assert query_params is None
 
 
+@pytest.mark.parametrize(
+    "trace_id",
+    [
+        "abc",
+        "..",
+        "../v2/scores",
+        "../projects",
+        "..%2Fprojects",
+        "%2e%2e%2f%2e%2e%2fprompts",
+        "x?fields=scores",
+        "a" * 255,
+        "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6",  # 31 characters
+        "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6dd",  # 33 characters
+        "1A2B3C4D5E6F7A8B9C0D1E2F3A4B5C6D",  # uppercase hex
+        "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5cze",  # non-hex character
+    ],
+)
+def test_resolve_feedback_request_rejects_malformed_trace_ids(
+    trace_id: str,
+    german_translations: dict[str, str],
+) -> None:
+    """Reject crafted trace IDs (path traversal, injection, overlong) at validation."""
+    request = _make_request({"trace_id": trace_id, "key": "f" * 64})
+
+    authorized, status, query_params = _resolve_feedback_request(
+        request=request,
+        expected_access_key="secret-salt",
+        translations=german_translations,
+    )
+
+    assert authorized is False
+    assert status == "Ungültige Bewertung"
+    assert query_params is None
+
+
+def test_resolve_feedback_request_rejects_malformed_access_key(
+    german_translations: dict[str, str],
+) -> None:
+    """Reject access keys that are not SHA-256 hex digests."""
+    request = _make_request({"trace_id": TRACE_ID, "key": "expected-key"})
+
+    authorized, status, query_params = _resolve_feedback_request(
+        request=request,
+        expected_access_key="secret-salt",
+        translations=german_translations,
+    )
+
+    assert authorized is False
+    assert status == "Ungültige Bewertung"
+    assert query_params is None
+
+
+def test_load_feedback_trace_skips_langfuse_for_malformed_trace_id(
+    german_translations: dict[str, str],
+) -> None:
+    """Malformed trace IDs must be rejected before any Langfuse client is created."""
+
+    def unexpected_factory() -> LangfuseClient:
+        raise AssertionError("Langfuse client must not be created for malformed trace ids")
+
+    request = _make_request({"trace_id": "../v2/scores", "key": "f" * 64})
+
+    input_text, output_text, used_documents, status = _load_feedback_trace(
+        request=request,
+        lf_factory=unexpected_factory,
+        expected_access_key="secret-salt",
+        score_name="user-thumbs",
+        translations=german_translations,
+    )
+
+    assert input_text == ""
+    assert output_text == ""
+    assert used_documents == ""
+    assert status == "Ungültige Bewertung"
+
+
 def test_load_feedback_trace_validates_query_token(german_translations: dict[str, str]) -> None:
     """Authorize using per-link token from URL and load trace IO."""
 
@@ -122,17 +287,17 @@ def test_load_feedback_trace_validates_query_token(german_translations: dict[str
             pass
 
         def get_trace_io(self, trace_id: str):
-            assert trace_id == "trace-123"
+            assert trace_id == TRACE_ID
             return "hello", "world", "!!!"
 
         def has_score(self, trace_id: str, score_name: str) -> bool:
-            assert trace_id == "trace-123"
+            assert trace_id == TRACE_ID
             assert score_name == "user-thumbs"
             return False
 
     salt = "secret-salt"
     expected = compute_feedback_token("hello", "world", salt)
-    request = _make_request({"trace_id": "trace-123", "key": expected})
+    request = _make_request({"trace_id": TRACE_ID, "key": expected})
 
     input_text, output_text, used_documents, status = _load_feedback_trace(
         request=request,
@@ -156,18 +321,18 @@ def test_load_feedback_trace_hides_io_when_score_exists(german_translations: dic
             pass
 
         def get_trace_io(self, trace_id: str):
-            assert trace_id == "trace-123"
+            assert trace_id == TRACE_ID
             return "hello", "world", "!!!"
 
         def has_score(self, trace_id: str, score_name: str) -> bool:
-            assert trace_id == "trace-123"
+            assert trace_id == TRACE_ID
             assert score_name == "user-thumbs"
             return True
 
     salt = "secret-salt"
     request = _make_request(
         {
-            "trace_id": "trace-123",
+            "trace_id": TRACE_ID,
             "key": compute_feedback_token("hello", "world", salt),
         }
     )
@@ -196,17 +361,17 @@ def test_load_feedback_trace_supports_empty_output_no_answer_trace(
             pass
 
         def get_trace_io(self, trace_id: str):
-            assert trace_id == "trace-123"
+            assert trace_id == TRACE_ID
             return "hello", "", ""
 
         def has_score(self, trace_id: str, score_name: str) -> bool:
-            assert trace_id == "trace-123"
+            assert trace_id == TRACE_ID
             assert score_name == "user-thumbs"
             return False
 
     salt = "secret-salt"
-    expected = compute_feedback_token("hello", "trace-123", salt)
-    request = _make_request({"trace_id": "trace-123", "key": expected})
+    expected = compute_feedback_token("hello", TRACE_ID, salt)
+    request = _make_request({"trace_id": TRACE_ID, "key": expected})
 
     input_text, output_text, used_documents, status = _load_feedback_trace(
         request=request,
@@ -232,7 +397,7 @@ def test_load_feedback_trace_reports_invalid_trace_id(german_translations: dict[
         def get_trace_io(self, trace_id: str):
             raise LangfuseError("trace not found")
 
-    request = _make_request({"trace_id": "bad", "key": "expected-key"})
+    request = _make_request({"trace_id": TRACE_ID, "key": "f" * 64})
 
     input_text, output_text, used_documents, status = _load_feedback_trace(
         request=request,
@@ -258,7 +423,7 @@ def test_load_feedback_trace_returns_load_error_when_score_lookup_fails(
             pass
 
         def get_trace_io(self, trace_id: str):
-            assert trace_id == "trace-123"
+            assert trace_id == TRACE_ID
             return "hello", "world", ""
 
         def has_score(self, trace_id: str, score_name: str) -> bool:
@@ -266,7 +431,7 @@ def test_load_feedback_trace_returns_load_error_when_score_lookup_fails(
 
     salt = "secret-salt"
     input_text, output_text, used_documents, status = _load_feedback_trace(
-        request=_make_request({"trace_id": "trace-123", "key": compute_feedback_token("hello", "world", salt)}),
+        request=_make_request({"trace_id": TRACE_ID, "key": compute_feedback_token("hello", "world", salt)}),
         lf_factory=DummyClient,
         expected_access_key=salt,
         score_name="user-thumbs",
@@ -286,7 +451,7 @@ def test_load_feedback_trace_returns_load_error_when_client_creation_fails(
     def failing_factory() -> LangfuseClient:
         raise RuntimeError("langfuse unreachable")
 
-    request = _make_request({"trace_id": "trace-123", "key": "expected-key"})
+    request = _make_request({"trace_id": TRACE_ID, "key": "f" * 64})
 
     input_text, output_text, used_documents, status = _load_feedback_trace(
         request=request,
@@ -314,7 +479,7 @@ def test_attach_evaluation_to_trace_records_tags_as_categorical_scores(monkeypat
 
     client = LangfuseClient()
     client.attach_evaluation_to_trace(
-        trace_id="trace-123",
+        trace_id=TRACE_ID,
         thumbs_up=True,
         comment="ok",
         user="sachbearbeiter",
@@ -322,19 +487,19 @@ def test_attach_evaluation_to_trace_records_tags_as_categorical_scores(monkeypat
     )
 
     assert recorded_calls[0]["name"] == "thumbs"
-    assert recorded_calls[0]["trace_id"] == "trace-123"
+    assert recorded_calls[0]["trace_id"] == TRACE_ID
     assert recorded_calls[0]["metadata"] == {"user": "sachbearbeiter"}
     assert recorded_calls[1] == {
         "name": "tags",
         "value": "outdated information",
-        "trace_id": "trace-123",
+        "trace_id": TRACE_ID,
         "data_type": "CATEGORICAL",
         "metadata": {"user": "sachbearbeiter"},
     }
     assert recorded_calls[2] == {
         "name": "tags",
         "value": "wrong tone",
-        "trace_id": "trace-123",
+        "trace_id": TRACE_ID,
         "data_type": "CATEGORICAL",
         "metadata": {"user": "sachbearbeiter"},
     }
@@ -349,7 +514,7 @@ def test_submit_feedback_only_stores_configured_tags(german_translations: dict[s
             self.score_name: str | None = None
 
         def get_trace_io(self, trace_id: str):
-            assert trace_id == "trace-123"
+            assert trace_id == TRACE_ID
             return "hello", "world", "!!!"
 
         def has_score(self, trace_id: str, score_name: str) -> bool:
@@ -370,7 +535,7 @@ def test_submit_feedback_only_stores_configured_tags(german_translations: dict[s
     salt = "secret-salt"
     client = DummyClient()
     result = _submit_feedback(
-        request=_make_request({"trace_id": "trace-123", "key": compute_feedback_token("hello", "world", salt)}),
+        request=_make_request({"trace_id": TRACE_ID, "key": compute_feedback_token("hello", "world", salt)}),
         lf_factory=lambda: client,
         expected_access_key=salt,
         score_name="configured-thumbs",
@@ -408,7 +573,7 @@ def test_submit_feedback_rejects_invalid_submission(
             self.evaluation_attached = False
 
         def get_trace_io(self, trace_id: str):
-            assert trace_id == "trace-123"
+            assert trace_id == TRACE_ID
             return "hello", "world", ""
 
         def has_score(self, trace_id: str, score_name: str) -> bool:
@@ -428,7 +593,7 @@ def test_submit_feedback_rejects_invalid_submission(
     salt = "secret-salt"
     client = DummyClient()
     result = _submit_feedback(
-        request=_make_request({"trace_id": "trace-123", "key": compute_feedback_token("hello", "world", salt)}),
+        request=_make_request({"trace_id": TRACE_ID, "key": compute_feedback_token("hello", "world", salt)}),
         lf_factory=lambda: client,
         expected_access_key=salt,
         score_name="user-thumbs",
@@ -454,7 +619,7 @@ def test_submit_feedback_returns_save_error_when_score_lookup_fails(
             self.evaluation_attached = False
 
         def get_trace_io(self, trace_id: str):
-            assert trace_id == "trace-123"
+            assert trace_id == TRACE_ID
             return "hello", "world", ""
 
         def has_score(self, trace_id: str, score_name: str) -> bool:
@@ -474,7 +639,7 @@ def test_submit_feedback_returns_save_error_when_score_lookup_fails(
     salt = "secret-salt"
     client = DummyClient()
     result = _submit_feedback(
-        request=_make_request({"trace_id": "trace-123", "key": compute_feedback_token("hello", "world", salt)}),
+        request=_make_request({"trace_id": TRACE_ID, "key": compute_feedback_token("hello", "world", salt)}),
         lf_factory=lambda: client,
         expected_access_key=salt,
         score_name="user-thumbs",
@@ -500,7 +665,7 @@ def test_submit_feedback_returns_save_error_when_client_creation_fails(
 
     salt = "secret-salt"
     result = _submit_feedback(
-        request=_make_request({"trace_id": "trace-123", "key": compute_feedback_token("hello", "world", salt)}),
+        request=_make_request({"trace_id": TRACE_ID, "key": compute_feedback_token("hello", "world", salt)}),
         lf_factory=failing_factory,
         expected_access_key=salt,
         score_name="user-thumbs",
@@ -523,7 +688,7 @@ def test_submit_feedback_accepts_current_helper_signature(german_translations: d
             self.evaluation_attached = False
 
         def get_trace_io(self, trace_id: str):
-            assert trace_id == "trace-123"
+            assert trace_id == TRACE_ID
             return "hello", "world", "!!!"
 
         def has_score(self, trace_id: str, score_name: str) -> bool:
@@ -542,7 +707,7 @@ def test_submit_feedback_accepts_current_helper_signature(german_translations: d
 
     salt = "secret-salt"
     result = _submit_feedback(
-        request=_make_request({"trace_id": "trace-123", "key": compute_feedback_token("hello", "world", salt)}),
+        request=_make_request({"trace_id": TRACE_ID, "key": compute_feedback_token("hello", "world", salt)}),
         lf_factory=DummyClient,
         expected_access_key=salt,
         score_name="user-thumbs",
@@ -565,7 +730,7 @@ def test_load_feedback_trace_uses_english_translations() -> None:
             pass
 
         def get_trace_io(self, trace_id: str):
-            assert trace_id == "trace-123"
+            assert trace_id == TRACE_ID
             return "hello", "world", "!!!"
 
         def has_score(self, trace_id: str, score_name: str) -> bool:
@@ -574,7 +739,7 @@ def test_load_feedback_trace_uses_english_translations() -> None:
     translations = _load_translations("en")
     salt = "secret-salt"
     input_text, output_text, used_documents, status = _load_feedback_trace(
-        request=_make_request({"trace_id": "trace-123", "key": compute_feedback_token("hello", "world", salt)}),
+        request=_make_request({"trace_id": TRACE_ID, "key": compute_feedback_token("hello", "world", salt)}),
         lf_factory=DummyClient,
         expected_access_key=salt,
         score_name="user-thumbs",
@@ -620,7 +785,7 @@ def test_build_feedback_frontend_creates_langfuse_client_per_request() -> None:
     load_fn = load_fns[0]
     assert load_fn is not None
     salt = "secret-salt"
-    request = _make_request({"trace_id": "trace-123", "key": compute_feedback_token("hello", "world", salt)})
+    request = _make_request({"trace_id": TRACE_ID, "key": compute_feedback_token("hello", "world", salt)})
 
     load_fn(request)
 
