@@ -8,7 +8,7 @@ from secrets import compare_digest
 from typing import Literal
 
 import gradio as gr
-from pydantic import AliasChoices, BaseModel, Field, ValidationError, field_validator
+from pydantic import AliasChoices, BaseModel, Field, ValidationError
 
 from app.observe.langfuse import LangfuseClient, LangfuseError
 from app.settings import FrontendSettings
@@ -34,22 +34,20 @@ class FeedbackSubmission(BaseModel):
 
 
 class FeedbackRequestQueryParams(BaseModel):
-    """Validate query parameters required for feedback access."""
+    """Validate query parameters required for feedback access.
 
-    trace_id: str | None = Field(default=None, max_length=255)
-    access_key: str | None = Field(default=None, validation_alias=AliasChoices("key", "token"), max_length=255)
+    Trace IDs are Langfuse-generated 32-character lowercase hex strings and access
+    keys are SHA-256 hex digests (64 characters). Strict patterns reject crafted
+    values (path traversal, query injection, overlong strings) before any Langfuse
+    request is made.
+    """
 
-    @field_validator("trace_id", "access_key")
-    @classmethod
-    def _validate_non_blank_value(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-
-        normalized_value = value.strip()
-        if not normalized_value:
-            raise ValueError("query parameter must not be blank")
-
-        return normalized_value
+    trace_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    access_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("key", "token"),
+        pattern=r"^[0-9a-f]{64}$",
+    )
 
 
 def _request_query_params(request: gr.Request | None) -> Mapping[str, str]:
