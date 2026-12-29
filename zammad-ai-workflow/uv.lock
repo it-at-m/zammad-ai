@@ -1155,7 +1155,7 @@ wheels = [
 
 [[package]]
 name = "langfuse"
-version = "4.18.0"
+version = "5.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "backoff" },
@@ -1168,9 +1168,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "wrapt" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/78/32/cfa4cfa87a73d5e9bc527e568d9eaad171ad8d3ff3ec8a796247b4a577c4/langfuse-4.18.0.tar.gz", hash = "sha256:fd529365207ecdefd778ad1a35056a2acee032ff0d75e18368c106fbc3cd865c", size = 395814, upload-time = "2026-10-14T08:40:45.485Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e0/67/a9abd9e95f19db994da5a2a25d0c6880f19e28cf8cdea507fec6039ec731/langfuse-5.4.0.tar.gz", hash = "sha256:779990c7c7e1156cb3de50284d6a14eee9220b5874491b627165c4217285f981", size = 461463, upload-time = "2026-12-29T11:06:38.081Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/49/49/2569267383ee0d0afeaab904aefaf77eb69fed023354e833fb49ebe7411e/langfuse-4.18.0-py3-none-any.whl", hash = "sha256:b0f14f30f9f147ca662eaa9998af374fc57b9e8a894f0ae86789cbbd96448289", size = 709950, upload-time = "2026-10-14T08:40:47.196Z" },
+    { url = "https://files.pythonhosted.org/packages/8f/80/588031cc446709d33b464a25768300156df67369dd9a4003c79bfb64a589/langfuse-5.4.0-py3-none-any.whl", hash = "sha256:2dba48c2a3a21c04c49df740e881a69534b40b5878b7bebeda3395f3a82b7752", size = 807123, upload-time = "2026-12-29T11:06:36.457Z" },
 ]
 
 [[package]]
@@ -2941,7 +2941,7 @@ requires-dist = [
     { name = "langchain-core", specifier = "==1.8.4" },
     { name = "langchain-openai", specifier = "==1.8.5" },
     { name = "langchain-qdrant", specifier = "==1.1.0" },
-    { name = "langfuse", specifier = "==4.18.0" },
+    { name = "langfuse", specifier = "==5.4.0" },
     { name = "markdownify", specifier = "==1.2.4" },
     { name = "openai", specifier = "==3.57.0" },
     { name = "pandas", specifier = "==3.1.1" },
