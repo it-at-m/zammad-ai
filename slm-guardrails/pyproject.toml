@@ -28,7 +28,7 @@ dependencies = [
     "gliner2==2.2.0",
     "gliclass==0.1.22",
     "torch==2.15.0+cpu; sys_platform == 'linux'",
-    "transformers==5.24.0",
+    "transformers==5.25.0",
     "setuptools==84.2.1",
     "peft==0.22.0",
 ]
